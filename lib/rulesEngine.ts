@@ -11,7 +11,7 @@ import {
 export type { ActivityConfig, ActivityId, OperatorConfig, OperatorId };
 export { getOperatorConfig, normalizeOperatorId, OPERATORS };
 
-export type PlatformChannel = "WhatsApp" | "Instagram" | "Desk";
+export type PlatformChannel = "WhatsApp" | "Instagram" | "Ad Click" | "Call" | "Desk";
 export type ConversationMode = "ai" | "human";
 export type PreferredLanguage = "en" | "hinglish" | "hi";
 
@@ -61,6 +61,7 @@ export interface WeatherCascadeState {
 }
 
 export interface SlotHold {
+  kind?: "guide";
   id: string;
   customerId: string;
   customerName: string;
@@ -125,6 +126,11 @@ export interface PromiseLedgerEntry {
   phone: string;
   customerName: string;
   channel:
+    | "WhatsApp"
+    | "Instagram"
+    | "Ad Click"
+    | "Call"
+    | "Desk Walk-in"
     | "WhatsApp AI"
     | "Instagram AI"
     | "Desk"
@@ -142,6 +148,7 @@ export interface OwnerAlert {
   timestamp: string;
   severity: "CRITICAL";
   assignedTo: "Owner / Receptionist";
+  channel?: PlatformChannel;
   customerId: string;
   phone: string;
   customerName: string;
@@ -154,6 +161,7 @@ export interface OwnerAlert {
 export interface HandoffRequest {
   id: string;
   customerId: string;
+  channel?: PlatformChannel;
   phone: string;
   customerName: string;
   customerMessage: string;
@@ -279,6 +287,7 @@ export interface ExtractedIntent {
 export interface AgentDecision {
   outcome:
     | "booked"
+    | "guide_held"
     | "updated"
     | "safety_refused"
     | "critical_escalated"
@@ -364,6 +373,7 @@ export const ANGER_RE =
 export const PARTY_RE =
   /(?:\bhum\s*(?:log\s*)?(\d{1,2})\s*(?:log\s*)?(?:hain|hai|log|bande)?\b|\bgroup\s+of\s+(\d{1,2})\b|\b\d{1,2}\s*(?:se|ko|to)\s*(\d{1,2})\s*(?:kar\s*do|kardo|karna|make|people|log)?\b|\b(?:for|make\s+it|add|book)\s+(\d{1,2})\b|\b(\d{1,2})\s*(?:people|persons|pax|seats?|log|logo|bande|members?|players?)\b)/i;
 
+const GUIDE_HOLD_MS = 10 * 60 * 1000;
 const HOLD_DURATION_MS = 15 * 60 * 1000;
 const GRACE_DURATION_MS = 15 * 60 * 1000;
 const GHOST_TIMEOUT_MS = 10 * 60 * 1000;
@@ -1230,6 +1240,7 @@ export function escalate_to_human(params: {
     timestamp: formatTimeNow(),
     severity: "CRITICAL",
     assignedTo: "Owner / Receptionist",
+    channel: params.channel ?? "WhatsApp",
     customerId: mem.customerId,
     phone: params.phone,
     customerName: params.name,
@@ -1721,6 +1732,7 @@ function buildSoftHold(params: {
   slot: string;
   partySize: number;
   unitPrice: number;
+  expiresAtMs?: number;
   now?: number;
 }): SoftHoldInfo {
   const op = OPERATORS[params.operatorId];
@@ -1736,7 +1748,7 @@ function buildSoftHold(params: {
     activityName: params.activityName,
     slot: params.slot,
     operatorName: op.name,
-    expiresAtMs: (params.now ?? Date.now()) + HOLD_DURATION_MS,
+    expiresAtMs: params.expiresAtMs ?? (params.now ?? Date.now()) + HOLD_DURATION_MS,
   };
 }
 
@@ -1748,7 +1760,8 @@ export function hold_slot(
   n: number,
   channel: PlatformChannel = "WhatsApp",
   now = Date.now(),
-  operatorId: OperatorId = "shanti_rishikesh"
+  operatorId: OperatorId = "shanti_rishikesh",
+  kind?: "guide"
 ): {
   ok: boolean;
   hold?: SlotHold;
@@ -1759,6 +1772,9 @@ export function hold_slot(
 } {
   const store = getStore(operatorId);
   const op = OPERATORS[operatorId];
+  if (!Number.isSafeInteger(n) || n < 1) {
+    return { ok: false, reason: "The hold requires a positive whole number of seats." };
+  }
   releaseExpiredHolds(now, operatorId);
 
   const mem = getOrCreateCustomerMemory(rawPhone, name, channel, now, operatorId);
@@ -1817,8 +1833,9 @@ export function hold_slot(
     slot: resolvedSlot,
     seats: n,
     channel,
+    kind,
     createdAtMs: now,
-    expiresAtMs: now + HOLD_DURATION_MS,
+    expiresAtMs: now + (kind === "guide" ? GUIDE_HOLD_MS : HOLD_DURATION_MS),
   };
   store.holds.push(hold);
   releaseExpiredHolds(now, operatorId);
@@ -1839,6 +1856,7 @@ export function hold_slot(
     slot: resolvedSlot,
     partySize: n,
     unitPrice: config.price,
+    expiresAtMs: hold.expiresAtMs,
     now,
   });
 
@@ -1847,7 +1865,9 @@ export function hold_slot(
     hold,
     softHold,
     remainingSeats: remaining,
-    reason: `Done! 15 mins ke liye ${n} seat(s) lock kar di hain (${config.name} ${resolvedSlot})—payment complete karo aur gear ready rakho.`,
+    reason: kind === "guide"
+      ? `Guide lock active for 10 minutes. Held ${n} seat(s) on ${config.name} at ${resolvedSlot}. Token advance: ₹${softHold.tokenPerHead} per person.`
+      : `Done! 15 mins ke liye ${n} seat(s) lock kar di hain (${config.name} ${resolvedSlot})—payment complete karo aur gear ready rakho.`,
   };
 }
 
@@ -2851,6 +2871,7 @@ export function processAgentDecision(
     const handoff: HandoffRequest = {
       id: nextId("HO", operatorId),
       customerId: mem.customerId,
+      channel,
       phone,
       customerName: name,
       customerMessage: rawMessage.slice(0, 200),
@@ -2895,6 +2916,35 @@ export function processAgentDecision(
       mem.lastSlot ??
       targetAct.slots[0];
     const targetGroupSize = parsedParty ?? existingBooking?.groupSize ?? 1;
+
+    if (targetAct.id === "rafting" && /\bguide lock\b/i.test(rawMessage)) {
+      const hold = hold_slot(
+        phone, name, targetAct.id, targetSlot, targetGroupSize,
+        channel, now, operatorId, "guide"
+      );
+      return {
+        outcome: hold.ok ? "guide_held" : "slot_full",
+        allowed: hold.ok,
+        mode: mem.mode,
+        preferredLanguage: mem.preferredLanguage,
+        operatorId,
+        customerId: mem.customerId,
+        ruleFired: hold.ok ? "GUIDE_CAPACITY_LOCK" : "ATOMIC_CAPACITY_GUARD",
+        discountIntent: guard.discountIntent,
+        isZeroHumorCase: false,
+        activityId: targetAct.id,
+        activityName: targetAct.name,
+        slot: targetSlot,
+        groupSize: targetGroupSize,
+        remainingSeats: hold.remainingSeats,
+        suggestedSlot: hold.suggestedSlot,
+        holdId: hold.hold?.id,
+        softHold: hold.softHold,
+        reason: hold.reason,
+        criticalAlertTriggered: false,
+        matchedKeywords: [],
+      };
+    }
 
     const result = bookOrUpdateSlot(
       phone,
