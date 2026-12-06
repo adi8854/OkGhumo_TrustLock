@@ -141,6 +141,7 @@ function fallbackReply(
     .map((t) => t.text);
   const lastAiReply = prevAiReplies[prevAiReplies.length - 1] ?? "";
 
+  if (decision.outcome === "guide_held") return decision.reason;
   if (decision.outcome === "language_switch") {
     return decision.reason;
   }
@@ -414,8 +415,12 @@ export async function POST(req: Request) {
       const message = typeof body.message === "string" ? body.message.trim() : "";
       const phone = typeof body.phone === "string" ? body.phone.trim() : "+91-98765-43210";
       const name = typeof body.name === "string" ? body.name.trim() : "Guest";
+      const adContext = typeof body.adContext === "string" ? body.adContext.trim() : "";
       const channel: PlatformChannel =
-        body.channel === "Instagram" || body.channel === "Desk"
+        body.channel === "Instagram" ||
+        body.channel === "Ad Click" ||
+        body.channel === "Call" ||
+        body.channel === "Desk"
           ? body.channel
           : "WhatsApp";
 
@@ -462,10 +467,10 @@ export async function POST(req: Request) {
         (b) => b.customerId === customerId && b.status === "confirmed"
       );
       const customerContext = existingBooking
-        ? `Active booking: ${existingBooking.activityName} (${existingBooking.activityId}) at ${existingBooking.slot} for ${existingBooking.groupSize}.`
+        ? `Active booking: ${existingBooking.activityName} (${existingBooking.activityId}) at ${existingBooking.slot} for ${existingBooking.groupSize}.${adContext ? ` ${adContext}` : ""}`
         : memory
-          ? `Known customer (${memory.name}), preferredLanguage=${memory.preferredLanguage}, party_size=${memory.partySize ?? "none"}, last_activity=${memory.lastActivityId ?? "none"}`
-          : "New customer with no active booking.";
+          ? `Known customer (${memory.name}), channel=${channel}, preferredLanguage=${memory.preferredLanguage}, party_size=${memory.partySize ?? "none"}, last_activity=${memory.lastActivityId ?? "none"}${adContext ? `. ${adContext}` : ""}`
+          : `New customer on ${channel} with no active booking.${adContext ? ` ${adContext}` : ""}`;
 
       const historyText = (memory?.conversationHistory ?? [])
         .slice(-6)
@@ -523,6 +528,7 @@ export async function POST(req: Request) {
       const updatedMem = postDecisionState.customerMemory[customerId];
       let rawReply: string;
       const bypassGeminiForDeterministic =
+        decision.outcome === "guide_held" ||
         decision.outcome === "prompt_injection" ||
         decision.outcome === "values_locked" ||
         decision.outcome === "faq_unknown" ||
@@ -575,7 +581,7 @@ export async function POST(req: Request) {
             customerName: name,
             promiseSummary: safeReply,
             status: ledgerStatus,
-            channel: channel === "Instagram" ? "Instagram AI" : "WhatsApp AI",
+            channel,
             linkedBookingId: decision.bookingId,
           },
           operatorId
