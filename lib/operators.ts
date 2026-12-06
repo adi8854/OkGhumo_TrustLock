@@ -12,6 +12,9 @@ export interface ActivityConfig {
   minAge: number;
   minWeight?: number;
   maxWeight?: number;
+  totalRafts?: number;
+  availableGuides?: number;
+  seatsPerRaft?: number;
 }
 
 export interface OperatorConfig {
@@ -51,8 +54,11 @@ export const OPERATORS: Record<OperatorId, OperatorConfig> = {
         price: 1000,
         walkInPrice: 1000,
         slots: ["09:00", "12:00", "15:00"],
-        capacity: 12,
+        capacity: 16,
         minAge: 14,
+        totalRafts: 2,
+        availableGuides: 2,
+        seatsPerRaft: 8,
       },
       bungee: {
         id: "bungee",

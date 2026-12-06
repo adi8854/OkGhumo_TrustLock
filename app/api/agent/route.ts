@@ -183,7 +183,8 @@ function fallbackReply(
     decision.outcome === "faq_answered" ||
     decision.outcome === "faq_unknown" ||
     decision.outcome === "values_locked" ||
-    decision.outcome === "critical_escalated"
+    decision.outcome === "critical_escalated" ||
+    decision.outcome === "weather_rescheduled"
   ) {
     return decision.reason;
   }
@@ -525,7 +526,8 @@ export async function POST(req: Request) {
         decision.outcome === "prompt_injection" ||
         decision.outcome === "values_locked" ||
         decision.outcome === "faq_unknown" ||
-        decision.outcome === "faq_answered";
+        decision.outcome === "faq_answered" ||
+        decision.outcome === "weather_rescheduled";
 
       if (ai && !usedFallback && !bypassGeminiForDeterministic) {
         try {
@@ -586,6 +588,7 @@ export async function POST(req: Request) {
         mode: decision.mode,
         preferredLanguage: decision.preferredLanguage,
         reply: safeReply,
+        softHold: decision.softHold,
         decision,
         extracted,
         usedFallback,

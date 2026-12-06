@@ -5,10 +5,12 @@ import {
   AlertTriangle,
   BookOpenCheck,
   Building2,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Clock,
+  Copy,
   FlaskConical,
   Headphones,
   HelpCircle,
@@ -32,6 +34,7 @@ import type {
   HandoffRequest,
   OperatorId,
   RedTeamReport,
+  SoftHoldInfo,
   VantiqState,
 } from "@/lib/rulesEngine";
 
@@ -41,6 +44,7 @@ interface ChatMessage {
   text: string;
   timestamp: string;
   outcome?: AgentDecision["outcome"];
+  softHold?: SoftHoldInfo;
 }
 
 interface DemoPreset {
@@ -177,6 +181,10 @@ function outcomeBadge(outcome?: AgentDecision["outcome"]) {
       label: "SLOT FULL",
       cls: "bg-amber-500/15 text-amber-300 border-amber-500/40",
     },
+    weather_rescheduled: {
+      label: "WEATHER CASCADE",
+      cls: "bg-[#B6FF3B]/15 text-[#B6FF3B] border-[#B6FF3B]/40",
+    },
     inquiry: {
       label: "LIVE AVAILABILITY",
       cls: "bg-white/10 text-white border-white/20",
@@ -225,6 +233,7 @@ export default function VantiqDashboardPage() {
   const [faqAnswerDrafts, setFaqAnswerDrafts] = useState<Record<string, string>>({});
   const [redTeamReport, setRedTeamReport] = useState<RedTeamReport | null>(null);
   const [redTeamExpanded, setRedTeamExpanded] = useState(true);
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
 
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const msgSeqRef = useRef<number>(0);
@@ -439,6 +448,7 @@ export default function VantiqDashboardPage() {
         silent?: boolean;
         mode?: "ai" | "human";
         reply?: string | null;
+        softHold?: SoftHoldInfo;
         decision?: AgentDecision;
         state?: VantiqState;
         error?: string;
@@ -460,6 +470,7 @@ export default function VantiqDashboardPage() {
             hour12: true,
           }),
           outcome: data.decision?.outcome,
+          softHold: data.softHold ?? data.decision?.softHold,
         };
 
         setMessages((prev) => [...prev, aiMsg]);
@@ -497,10 +508,28 @@ export default function VantiqDashboardPage() {
       const data = (await res.json()) as {
         ok?: boolean;
         message?: string;
+        cascadePrompt?: string;
         state?: VantiqState;
       };
       if (data.state) syncStateAndHandoffs(data.state, activeTab);
       if (data.message) showToast(data.message);
+      if (payload.action === "river_rise" && data.cascadePrompt) {
+        msgSeqRef.current += 1;
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `weather-${msgSeqRef.current}`,
+            sender: "ai",
+            text: data.cascadePrompt ?? "",
+            timestamp: new Date().toLocaleTimeString("en-IN", {
+              hour: "2-digit",
+              minute: "2-digit",
+              hour12: true,
+            }),
+            outcome: "weather_rescheduled",
+          },
+        ]);
+      }
       if (payload.action === "reset") {
         setCustomerName(DEFAULT_NAME);
         setCustomerPhone(DEFAULT_PHONE);
@@ -762,6 +791,55 @@ export default function VantiqDashboardPage() {
                     )}
                     <p className="whitespace-pre-wrap">{msg.text}</p>
                   </div>
+
+                  {/* ₹200/Head Token-Advance Soft-Hold + "Copy Squad Split" Card */}
+                  {msg.sender === "ai" && msg.softHold && (
+                    <div className="mt-2 max-w-[82%] w-full rounded-xl border border-[#B6FF3B]/50 bg-[#161b22] p-3 text-xs space-y-2 shadow">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-bold text-[#B6FF3B]">
+                          Token Advance: ₹{msg.softHold.tokenPerHead} × {msg.softHold.partySize} = ₹
+                          {msg.softHold.totalToken.toLocaleString("en-IN")}
+                        </span>
+                        <span className="rounded bg-[#B6FF3B]/15 px-1.5 py-0.5 text-[10px] font-semibold text-[#B6FF3B]">
+                          15-min Auto-Expiry
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-[#8b949e] leading-snug">
+                        Pay via verified OkGhumo UPI (<span className="font-mono text-white">okghumo@upi</span>). Balance ₹
+                        {msg.softHold.balanceAtDesk.toLocaleString("en-IN")} payable at check-in desk.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const sh = msg.softHold!;
+                          const actShort = sh.activityName.includes("Rafting")
+                            ? "Rafting"
+                            : sh.activityName;
+                          const opShort = sh.operatorName.replace(/\s*\(.*\)/, "");
+                          const splitMsg = `Guys! Locked our ${actShort} slot for ${sh.partySize} people on ${opShort}. Pay ₹200/head token in 15 mins or we lose the raft!`;
+                          void navigator.clipboard?.writeText(splitMsg);
+                          setCopiedMsgId(msg.id);
+                          showToast("Copied Squad Split message to clipboard!");
+                          setTimeout(() => {
+                            setCopiedMsgId((prev) => (prev === msg.id ? null : prev));
+                          }, 2500);
+                        }}
+                        className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#B6FF3B] px-3 py-1.5 text-[11px] font-bold text-black hover:brightness-95 transition cursor-pointer"
+                      >
+                        {copiedMsgId === msg.id ? (
+                          <>
+                            <Check className="h-3.5 w-3.5" />
+                            Copied Squad Split!
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3.5 w-3.5" />
+                            Copy Squad Split
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  )}
                   <span className="mt-1 text-[10px] text-[#8b949e] px-1.5">
                     {msg.sender === "user"
                       ? customerName || DEFAULT_NAME
@@ -1336,7 +1414,7 @@ export default function VantiqDashboardPage() {
 
                           {cancelled ? (
                             <span className="shrink-0 rounded bg-[#ef4444] px-1.5 py-0.5 text-[10px] font-bold text-white">
-                              CANCELLED
+                              CANCELLED_WEATHER
                             </span>
                           ) : (
                             <span
@@ -1350,6 +1428,16 @@ export default function VantiqDashboardPage() {
                             </span>
                           )}
                         </div>
+
+                        {slot.totalRafts !== undefined &&
+                          slot.availableGuides !== undefined &&
+                          slot.seatsPerRaft !== undefined && (
+                            <div className="mt-1.5 text-[10px] font-mono text-[#8b949e]">
+                              {slot.totalRafts} Rafts · {slot.availableGuides}{" "}
+                              {slot.availableGuides === 1 ? "Guide" : "Guides"} ·{" "}
+                              {slot.capacity} max seats
+                            </div>
+                          )}
 
                         <div className="mt-2.5 h-1.5 w-full rounded-full bg-[#161b22] overflow-hidden">
                           <div

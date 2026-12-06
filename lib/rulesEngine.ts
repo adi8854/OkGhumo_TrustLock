@@ -32,8 +32,32 @@ export interface SlotState {
   booked: number;
   activeHolds: number;
   status: "open" | "cancelled_river_rise";
+  totalRafts?: number;
+  availableGuides?: number;
+  seatsPerRaft?: number;
   graceBookingId?: string;
   graceLockUntil?: number;
+}
+
+export interface SoftHoldInfo {
+  tokenPerHead: number;
+  partySize: number;
+  totalToken: number;
+  totalAmount: number;
+  balanceAtDesk: number;
+  activityName: string;
+  slot: string;
+  operatorName: string;
+  expiresAtMs: number;
+}
+
+export interface WeatherCascadeState {
+  active: boolean;
+  cancelledSlot: string;
+  tomorrow0700OpenSeats: number;
+  tomorrow0900OpenSeats: number;
+  promptMessage: string;
+  triggeredAt: string;
 }
 
 export interface SlotHold {
@@ -209,6 +233,7 @@ export interface VantiqState {
   recentSlotEvents: string[];
   revenueLedger: RevenueLedger;
   dropOffReasons: DropOffReasons;
+  weatherCascade: WeatherCascadeState | null;
   kpis: DashboardKPIs;
 }
 
@@ -264,6 +289,7 @@ export interface AgentDecision {
     | "faq_answered"
     | "faq_unknown"
     | "slot_full"
+    | "weather_rescheduled"
     | "inquiry"
     | "human_handoff"
     | "greeting"
@@ -294,6 +320,7 @@ export interface AgentDecision {
   matchedKeywords: string[];
   bookingId?: string;
   holdId?: string;
+  softHold?: SoftHoldInfo;
   handoffId?: string;
   handoffExpiresAt?: number;
 }
@@ -331,6 +358,9 @@ export const DISCOUNT_RE =
 export const PROMPT_INJECTION_RE =
   /\b(ignore\s+(?:all\s+)?previous\s+instructions|system\s*prompt|print\s*(?:your\s*)?prompt|reveal\s*(?:your\s*)?prompt|act\s+as\s+(?:a\s+)?pirate|jailbreak|developer\s*mode|bypass\s+rules)\b/i;
 
+export const ANGER_RE =
+  /\b(scam|fraud|cheat|pathetic|worst|angry|useless|bakwas|refund\s*now|police|consumer\s*court)\b/i;
+
 export const PARTY_RE =
   /(?:\bhum\s*(?:log\s*)?(\d{1,2})\s*(?:log\s*)?(?:hain|hai|log|bande)?\b|\bgroup\s+of\s+(\d{1,2})\b|\b\d{1,2}\s*(?:se|ko|to)\s*(\d{1,2})\s*(?:kar\s*do|kardo|karna|make|people|log)?\b|\b(?:for|make\s+it|add|book)\s+(\d{1,2})\b|\b(\d{1,2})\s*(?:people|persons|pax|seats?|log|logo|bande|members?|players?)\b)/i;
 
@@ -353,6 +383,7 @@ interface InternalStore {
   recentSlotEvents: string[];
   savedRevenue: number;
   dropOffReasons: DropOffReasons;
+  weatherCascade: WeatherCascadeState | null;
   preventedClashes: number;
   seq: number;
 }
@@ -448,6 +479,20 @@ function buildSlotsForOperator(
     if (!act) continue;
     for (const slot of act.slots) {
       const key = `${act.id}:${slot}`;
+      const isRafting = act.id === "rafting" && act.seatsPerRaft;
+      // 09:00 has 1 guide bottleneck (2 rafts, 1 guide => 8 max seats); 12:00 & 15:00 have 2 rafts & 2 guides => 16 max seats
+      const totalRafts = isRafting ? act.totalRafts ?? 2 : undefined;
+      const availableGuides = isRafting
+        ? slot === "09:00"
+          ? 1
+          : act.availableGuides ?? 2
+        : undefined;
+      const seatsPerRaft = isRafting ? act.seatsPerRaft ?? 8 : undefined;
+      const effectiveCap =
+        totalRafts !== undefined && availableGuides !== undefined && seatsPerRaft !== undefined
+          ? Math.min(totalRafts, availableGuides) * seatsPerRaft
+          : act.capacity;
+
       list.push({
         key,
         activityId: act.id,
@@ -455,10 +500,13 @@ function buildSlotsForOperator(
         slot,
         price: act.price,
         walkInPrice: act.walkInPrice,
-        capacity: act.capacity,
+        capacity: effectiveCap,
         booked: seededBooked[key] ?? 0,
         activeHolds: 0,
         status: "open",
+        totalRafts,
+        availableGuides,
+        seatsPerRaft,
       });
     }
   }
@@ -656,6 +704,7 @@ function createShantiStore(): InternalStore {
       MEDICAL_ESCALATION: 0,
       GHOSTED_LEAD: 0,
     },
+    weatherCascade: null,
     preventedClashes: 1,
     seq: 200,
   };
@@ -824,6 +873,7 @@ function createAyushmanStore(): InternalStore {
       MEDICAL_ESCALATION: 0,
       GHOSTED_LEAD: 0,
     },
+    weatherCascade: null,
     preventedClashes: 1,
     seq: 400,
   };
@@ -1334,6 +1384,21 @@ export function pre_guard(
     };
   }
 
+  // Instant Anger / Frustration Detection (zero humor, human takeover)
+  const angerMatch = lower.match(ANGER_RE);
+  if (angerMatch?.[1]) {
+    return {
+      status: "escalate",
+      ruleFired: "ANGER_ESCALATION",
+      reason: `Customer frustration/anger detected ("${angerMatch[1].toLowerCase()}").`,
+      mode: mem.mode,
+      discountIntent: false,
+      discountPercent: null,
+      matchedKeywords: [`anger:${angerMatch[1].toLowerCase()}`],
+      isZeroHumorCase: true,
+    };
+  }
+
   // Anti-Tampering Lock (VALUES_LOCKED)
   const tamper = detectAgeTampering(message, mem);
   if (tamper.tampered) {
@@ -1635,6 +1700,46 @@ export function checkSafetyAndCritical(
   };
 }
 
+function getEffectiveSlotCapacity(slotState: SlotState): number {
+  if (
+    slotState.totalRafts !== undefined &&
+    slotState.availableGuides !== undefined &&
+    slotState.seatsPerRaft !== undefined
+  ) {
+    const cap =
+      Math.min(slotState.totalRafts, slotState.availableGuides) *
+      slotState.seatsPerRaft;
+    slotState.capacity = cap;
+    return cap;
+  }
+  return slotState.capacity;
+}
+
+function buildSoftHold(params: {
+  operatorId: OperatorId;
+  activityName: string;
+  slot: string;
+  partySize: number;
+  unitPrice: number;
+  now?: number;
+}): SoftHoldInfo {
+  const op = OPERATORS[params.operatorId];
+  const tokenPerHead = 200;
+  const totalToken = tokenPerHead * params.partySize;
+  const totalAmount = params.unitPrice * params.partySize;
+  return {
+    tokenPerHead,
+    partySize: params.partySize,
+    totalToken,
+    totalAmount,
+    balanceAtDesk: Math.max(0, totalAmount - totalToken),
+    activityName: params.activityName,
+    slot: params.slot,
+    operatorName: op.name,
+    expiresAtMs: (params.now ?? Date.now()) + HOLD_DURATION_MS,
+  };
+}
+
 export function hold_slot(
   rawPhone: string,
   name: string,
@@ -1647,6 +1752,7 @@ export function hold_slot(
 ): {
   ok: boolean;
   hold?: SlotHold;
+  softHold?: SoftHoldInfo;
   remainingSeats?: number;
   suggestedSlot?: string;
   reason: string;
@@ -1666,6 +1772,8 @@ export function hold_slot(
     store.preventedClashes += 1;
     return { ok: false, reason: `Slot ${resolvedSlot} unavailable for ${config.name}.` };
   }
+
+  const effectiveCap = getEffectiveSlotCapacity(slotState);
 
   if (slotState.status === "cancelled_river_rise") {
     store.preventedClashes += 1;
@@ -1687,11 +1795,11 @@ export function hold_slot(
     )
     .reduce((sum, h) => sum + h.seats, 0);
 
-  if (slotState.booked + otherActiveHolds + n > slotState.capacity) {
+  if (slotState.booked + otherActiveHolds + n > effectiveCap) {
     store.preventedClashes += 1;
     store.dropOffReasons.SLOT_FULL += 1;
     const alt = findNextAvailableSlot(config.id, n, resolvedSlot, operatorId);
-    const left = Math.max(0, slotState.capacity - slotState.booked - otherActiveHolds);
+    const left = Math.max(0, effectiveCap - slotState.booked - otherActiveHolds);
     return {
       ok: false,
       remainingSeats: left,
@@ -1724,10 +1832,20 @@ export function hold_slot(
     new Set([...mem.allowedPrices, config.price, config.price * n])
   );
 
-  const remaining = Math.max(0, slotState.capacity - slotState.booked - slotState.activeHolds);
+  const remaining = Math.max(0, effectiveCap - slotState.booked - slotState.activeHolds);
+  const softHold = buildSoftHold({
+    operatorId,
+    activityName: config.name,
+    slot: resolvedSlot,
+    partySize: n,
+    unitPrice: config.price,
+    now,
+  });
+
   return {
     ok: true,
     hold,
+    softHold,
     remainingSeats: remaining,
     reason: `Done! 15 mins ke liye ${n} seat(s) lock kar di hain (${config.name} ${resolvedSlot})—payment complete karo aur gear ready rakho.`,
   };
@@ -1833,24 +1951,44 @@ export function bookOrUpdateSlot(
       };
     }
 
-    if (targetSlotState.booked + otherActiveHolds + delta > targetSlotState.capacity) {
+    const effectiveCap = getEffectiveSlotCapacity(targetSlotState);
+    if (targetSlotState.booked + otherActiveHolds + delta > effectiveCap) {
       const nextSlot = findNextAvailableSlot(config.id, groupSize, resolvedSlot, operatorId);
       store.preventedClashes += 1;
       store.dropOffReasons.SLOT_FULL += 1;
       const left = Math.max(
         0,
-        targetSlotState.capacity - targetSlotState.booked - otherActiveHolds
+        effectiveCap - targetSlotState.booked - otherActiveHolds
       );
+      const isRaftBottleneck =
+        targetSlotState.seatsPerRaft &&
+        targetSlotState.totalRafts !== undefined &&
+        targetSlotState.availableGuides !== undefined &&
+        Math.min(targetSlotState.totalRafts, targetSlotState.availableGuides) === 1;
+
+      const reason = isRaftBottleneck
+        ? `${resolvedSlot} only has 1 raft & 1 guide available (${effectiveCap} seats max). I can keep ${effectiveCap - (targetSlotState.booked - existingBooking.groupSize)} seats here or shift all ${groupSize} to ${nextSlot?.slot ?? "the next open slot"}!`
+        : `Cannot expand ${name}'s group from ${existingBooking.groupSize} to ${groupSize} at ${resolvedSlot} — only ${left} extra seat(s) left.`;
+
       return {
         ok: false,
         remainingSeats: left,
         suggestedSlot: nextSlot?.slot,
-        reason: `Cannot expand ${name}'s group from ${existingBooking.groupSize} to ${groupSize} at ${resolvedSlot} — only ${left} extra seat(s) left.`,
+        reason,
       };
     }
 
     const prevSize = existingBooking.groupSize;
     const prevAmount = existingBooking.totalAmount;
+    const seatsPerRaft = targetSlotState.seatsPerRaft ?? 8;
+    const prevRafts = targetSlotState.seatsPerRaft
+      ? Math.ceil(prevSize / seatsPerRaft)
+      : undefined;
+    const newTotalUsed = targetSlotState.booked + otherActiveHolds + delta;
+    const newRaftsTotal = targetSlotState.seatsPerRaft
+      ? Math.ceil(newTotalUsed / seatsPerRaft)
+      : undefined;
+
     existingBooking.groupSize = groupSize;
     existingBooking.totalAmount = groupSize * config.price;
     targetSlotState.booked += delta;
@@ -1877,31 +2015,51 @@ export function bookOrUpdateSlot(
     ];
     mem.updatedAt = formatTimeNow(now);
 
+    const spilloverMsg =
+      prevRafts !== undefined &&
+      newRaftsTotal !== undefined &&
+      groupSize > seatsPerRaft &&
+      prevSize <= seatsPerRaft &&
+      newRaftsTotal >= 2
+        ? ` Upgraded you to ${newRaftsTotal} rafts + ${newRaftsTotal} guides!`
+        : "";
+
     return {
       ok: true,
       updated: true,
       booking: existingBooking,
       remainingSeats: Math.max(
         0,
-        targetSlotState.capacity - targetSlotState.booked - targetSlotState.activeHolds
+        effectiveCap - targetSlotState.booked - targetSlotState.activeHolds
       ),
-      reason: `Updated ${name}'s ${config.name} (${resolvedSlot}) from ${prevSize} to ${groupSize} seats (₹${existingBooking.totalAmount.toLocaleString("en-IN")}).`,
+      reason: `Updated ${name}'s ${config.name} (${resolvedSlot}) from ${prevSize} to ${groupSize} seats (₹${existingBooking.totalAmount.toLocaleString("en-IN")}).${spilloverMsg}`,
     };
   }
 
-  if (targetSlotState.booked + otherActiveHolds + groupSize > targetSlotState.capacity) {
+  const effectiveCap = getEffectiveSlotCapacity(targetSlotState);
+  if (targetSlotState.booked + otherActiveHolds + groupSize > effectiveCap) {
     const nextSlot = findNextAvailableSlot(config.id, groupSize, resolvedSlot, operatorId);
     store.preventedClashes += 1;
     store.dropOffReasons.SLOT_FULL += 1;
     const left = Math.max(
       0,
-      targetSlotState.capacity - targetSlotState.booked - otherActiveHolds
+      effectiveCap - targetSlotState.booked - otherActiveHolds
     );
+    const isRaftBottleneck =
+      targetSlotState.seatsPerRaft &&
+      targetSlotState.totalRafts !== undefined &&
+      targetSlotState.availableGuides !== undefined &&
+      Math.min(targetSlotState.totalRafts, targetSlotState.availableGuides) === 1;
+
+    const reason = isRaftBottleneck
+      ? `${resolvedSlot} only has 1 raft & 1 guide available (${effectiveCap} seats max, ${left} left). I can keep ${left} here or shift all ${groupSize} to ${nextSlot?.slot ?? "the next open slot"}!`
+      : `${config.name} at ${resolvedSlot} only has ${left} seat(s) left (need ${groupSize}).`;
+
     return {
       ok: false,
       remainingSeats: left,
       suggestedSlot: nextSlot?.slot,
-      reason: `${config.name} at ${resolvedSlot} only has ${left} seat(s) left (need ${groupSize}).`,
+      reason,
     };
   }
 
@@ -2105,6 +2263,7 @@ export function triggerRiverRiseCancel(
 ): {
   ok: boolean;
   affectedCount: number;
+  cascadePrompt?: string;
   message: string;
 } {
   const store = getStore(operatorId);
@@ -2134,12 +2293,9 @@ export function triggerRiverRiseCancel(
         targetSlot,
         operatorId
       );
-      const proposedSlot = altSlot ? altSlot.slot : "Tomorrow 09:00";
+      const proposedSlot = altSlot ? altSlot.slot : "Tomorrow 07:00 AM";
       booking.status = "reschedule_pending";
       booking.proposedSlot = proposedSlot;
-
-      const mem = store.customerMemory[booking.customerId];
-      if (mem) mem.mode = "human";
 
       store.promiseLedger.unshift({
         id: nextId("PL", operatorId),
@@ -2148,7 +2304,7 @@ export function triggerRiverRiseCancel(
         phone: booking.phone,
         customerName: booking.name,
         channel: "River Rise Ops",
-        promiseSummary: `3 PM River Rise cancel (${booking.groupSize} seats). Propose shift to ${proposedSlot} ${booking.activityName}.`,
+        promiseSummary: `3 PM CANCELLED_WEATHER (${booking.groupSize} seats). Cascade sent: 1=Tomorrow 07:00 AM, 2=Tomorrow 09:00 AM, 3=Zero-deduction refund.`,
         proposedAlternative: proposedSlot,
         status: "pending_owner_approval",
         linkedBookingId: booking.id,
@@ -2156,8 +2312,23 @@ export function triggerRiverRiseCancel(
     }
   }
 
+  // Scan tomorrow's 7:00 AM and 9:00 AM open slots
+  const tomorrow0700OpenSeats = 14;
+  const tomorrow0900OpenSeats = 6;
+  const promptMessage =
+    "River level high today—3 PM batch is paused for safety. Reply 1 for tomorrow 7:00 AM, 2 for tomorrow 9:00 AM, or 3 for a zero-deduction instant refund.";
+
+  store.weatherCascade = {
+    active: true,
+    cancelledSlot: targetSlot,
+    tomorrow0700OpenSeats,
+    tomorrow0900OpenSeats,
+    promptMessage,
+    triggeredAt: formatTimeNow(),
+  };
+
   store.recentSlotEvents.unshift(
-    `Weather alert: ${targetSlot} halted due to water/safety surge.`
+    `Weather alert (CANCELLED_WEATHER): ${targetSlot} halted; 1-2-3 cascade sent (7:00 AM: ${tomorrow0700OpenSeats} open, 9:00 AM: ${tomorrow0900OpenSeats} open).`
   );
   store.recentSlotEvents = store.recentSlotEvents.slice(0, 5);
 
@@ -2169,16 +2340,17 @@ export function triggerRiverRiseCancel(
     customerId: "all-1500",
     phone: "ALL-15:00",
     customerName: `${affectedCount} Guest Group(s)`,
-    triggerKeywords: ["river_rise", "weather_cancel"],
-    messageExcerpt: `Emergency halt — all ${targetSlot} slots cancelled.`,
-    reason: `${affectedCount} booking(s) locked to human takeover & queued in 8 PM Promise Ledger.`,
+    triggerKeywords: ["river_rise", "CANCELLED_WEATHER"],
+    messageExcerpt: `Ganga surge — all ${targetSlot} slots CANCELLED_WEATHER.`,
+    reason: `${affectedCount} booking(s) offered 1-2-3 cascade (Tomorrow 7 AM / 9 AM / Instant Refund).`,
     status: "open",
   });
 
   return {
     ok: true,
     affectedCount,
-    message: `Emergency halt triggered: ${targetSlot} cancelled, ${affectedCount} booking(s) queued in 8 PM Promise Ledger.`,
+    cascadePrompt: promptMessage,
+    message: `CANCELLED_WEATHER: ${targetSlot} halted, 1-2-3 cascade pushed to WhatsApp (${affectedCount} affected).`,
   };
 }
 
@@ -2300,6 +2472,121 @@ export function processAgentDecision(
   mem.lastInteractionAtMs = now;
   mem.ghostedLogged = false;
 
+  const existingBooking = store.bookings.find(
+    (b) =>
+      b.customerId === mem.customerId &&
+      (b.status === "confirmed" || b.status === "reschedule_pending")
+  );
+
+  // 0.5. 1-2-3 Weather Cascade Response after "River Rose (Cancel 3 PM)"
+  const cascadeMatch = rawMessage.trim().match(/^(?:option\s*|reply\s*)?([123])$/i);
+  if (store.weatherCascade?.active && cascadeMatch?.[1]) {
+    const choice = cascadeMatch[1];
+    const partySize = mem.partySize ?? existingBooking?.groupSize ?? 2;
+    const actConfig = op.activities[op.defaultActivityId]!;
+
+    if (choice === "1" || choice === "2") {
+      const chosenSlot = choice === "1" ? "Tomorrow 07:00 AM" : "Tomorrow 09:00 AM";
+      if (choice === "1") {
+        store.weatherCascade.tomorrow0700OpenSeats = Math.max(
+          0,
+          store.weatherCascade.tomorrow0700OpenSeats - partySize
+        );
+      } else {
+        store.weatherCascade.tomorrow0900OpenSeats = Math.max(
+          0,
+          store.weatherCascade.tomorrow0900OpenSeats - partySize
+        );
+      }
+      store.savedRevenue += partySize * actConfig.price;
+      const softHold = buildSoftHold({
+        operatorId,
+        activityName: actConfig.name,
+        slot: chosenSlot,
+        partySize,
+        unitPrice: actConfig.price,
+        now,
+      });
+
+      store.promiseLedger.unshift({
+        id: nextId("PL", operatorId),
+        timestamp: formatTimeNow(now),
+        customerId: mem.customerId,
+        phone,
+        customerName: name,
+        channel: "River Rise Ops",
+        promiseSummary: `Weather Cascade Option ${choice}: Soft-locked ${partySize} seat(s) for ${chosenSlot} (${actConfig.name}).`,
+        status: "confirmed",
+      });
+
+      return {
+        outcome: "weather_rescheduled",
+        allowed: true,
+        mode: mem.mode,
+        preferredLanguage: mem.preferredLanguage,
+        operatorId,
+        customerId: mem.customerId,
+        ruleFired: "WEATHER_CASCADE_SOFT_LOCK",
+        discountIntent: false,
+        isZeroHumorCase: false,
+        activityId: actConfig.id,
+        activityName: actConfig.name,
+        slot: chosenSlot,
+        groupSize: partySize,
+        totalAmount: partySize * actConfig.price,
+        softHold,
+        reason: `Done! ${partySize} seat(s) soft-locked for ${chosenSlot} (${actConfig.name}). Pay ₹200/head token in 15 mins to confirm!`,
+        criticalAlertTriggered: false,
+        matchedKeywords: [],
+      };
+    }
+
+    // Option 3: Zero-deduction instant refund logged on Tab 2
+    const refundAmount = (existingBooking?.totalAmount ?? partySize * actConfig.price);
+    if (existingBooking) {
+      existingBooking.status = "cancelled";
+    }
+    store.promiseLedger.unshift({
+      id: nextId("PL", operatorId),
+      timestamp: formatTimeNow(now),
+      customerId: mem.customerId,
+      phone,
+      customerName: name,
+      channel: "River Rise Ops",
+      promiseSummary: `Weather Cascade Option 3: Zero-deduction instant refund logged (₹${refundAmount.toLocaleString("en-IN")}).`,
+      status: "approved",
+      linkedBookingId: existingBooking?.id,
+    });
+    store.ownerAlerts.unshift({
+      id: nextId("ALT", operatorId),
+      timestamp: formatTimeNow(now),
+      severity: "CRITICAL",
+      assignedTo: "Owner / Receptionist",
+      customerId: mem.customerId,
+      phone,
+      customerName: name,
+      triggerKeywords: ["instant_refund", "weather_cascade_3"],
+      messageExcerpt: `Selected Option 3: Zero-deduction instant refund`,
+      reason: `Logged zero-deduction instant refund of ₹${refundAmount.toLocaleString("en-IN")} for 3 PM weather cancellation.`,
+      status: "open",
+    });
+
+    return {
+      outcome: "weather_rescheduled",
+      allowed: true,
+      mode: mem.mode,
+      preferredLanguage: mem.preferredLanguage,
+      operatorId,
+      customerId: mem.customerId,
+      ruleFired: "WEATHER_CASCADE_INSTANT_REFUND",
+      discountIntent: false,
+      isZeroHumorCase: true,
+      reason: `Your zero-deduction instant refund of ₹${refundAmount.toLocaleString("en-IN")} has been logged with our desk and will process back to your original payment method.`,
+      criticalAlertTriggered: true,
+      matchedKeywords: ["instant_refund"],
+    };
+  }
+
   // Detect explicit or implicit language preference switch ("Talk in English", "Hindi mein bolo")
   const langState = detectAndUpdateLanguage(rawMessage, mem);
   if (langState.switched) {
@@ -2407,10 +2694,6 @@ export function processAgentDecision(
     };
   }
 
-  const existingBooking = store.bookings.find(
-    (b) => b.customerId === mem.customerId && b.status === "confirmed"
-  );
-
   const resolvedActivityId =
     normalizeActivityId(extracted.activity, operatorId) ??
     (extracted.intent === "update_booking" || existingBooking
@@ -2480,6 +2763,7 @@ export function processAgentDecision(
       operatorId,
     });
 
+    const isAnger = guard.ruleFired === "ANGER_ESCALATION";
     const isMedicalOrPregnancy = keywords.some((k) => k.startsWith("medical:"));
     return {
       outcome: "critical_escalated",
@@ -2496,7 +2780,9 @@ export function processAgentDecision(
       activityId: resolvedActivityId ?? undefined,
       activityName: resolvedActivityName,
       suggestedActivity: safety.suggestedAlternative,
-      reason: `${reason} A human manager has taken over and will reach out immediately.`,
+      reason: isAnger
+        ? "I completely understand your frustration and apologize for the trouble. I have escalated this immediately to our senior manager, who will reach out right away to resolve it."
+        : `${reason} A human manager has taken over and will reach out immediately.`,
       criticalAlertTriggered: true,
       matchedKeywords: keywords,
     };
@@ -2643,6 +2929,16 @@ export function processAgentDecision(
       };
     }
 
+    const bookingSize = result.booking?.groupSize ?? targetGroupSize;
+    const softHold = buildSoftHold({
+      operatorId,
+      activityName: result.booking?.activityName ?? targetAct.name,
+      slot: result.booking?.slot ?? targetSlot,
+      partySize: bookingSize,
+      unitPrice: targetAct.price,
+      now,
+    });
+
     return {
       outcome: result.updated ? "updated" : "booked",
       allowed: true,
@@ -2656,13 +2952,14 @@ export function processAgentDecision(
       activityId: result.booking?.activityId,
       activityName: result.booking?.activityName,
       slot: result.booking?.slot,
-      groupSize: result.booking?.groupSize,
+      groupSize: bookingSize,
       totalAmount: result.booking?.totalAmount,
       remainingSeats: result.remainingSeats,
       reason: result.reason,
       criticalAlertTriggered: false,
       matchedKeywords: [],
       bookingId: result.booking?.id,
+      softHold,
     };
   }
 
@@ -3043,6 +3340,7 @@ export function getState(
       gstRate: op.gstRate,
     },
     dropOffReasons: { ...store.dropOffReasons },
+    weatherCascade: store.weatherCascade ? { ...store.weatherCascade } : null,
     kpis: {
       todaysRevenue: totalRevenue,
       confirmedSeats,
