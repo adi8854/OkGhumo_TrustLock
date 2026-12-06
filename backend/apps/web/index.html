@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OkGhumo — Omnichannel AI Booking Agent</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen font-sans">
+  <header class="border-b border-slate-800 bg-slate-900/80 px-6 py-3 flex items-center justify-between">
+    <div class="flex items-center gap-3">
+      <span class="px-2.5 py-1 rounded-md bg-emerald-500/20 text-emerald-300 font-bold text-sm tracking-wide">OkGhumo AI</span>
+      <h1 class="text-base font-semibold text-slate-200">Omnichannel Booking Agent &amp; Operator Desk</h1>
+    </div>
+    <span class="text-xs text-slate-400">The Next Bet &times; Bucketlistt Hackathon</span>
+  </header>
+
+  <main class="grid grid-cols-1 lg:grid-cols-2 h-[calc(100vh-57px)]">
+    <!-- LEFT PANEL: OMNICHANNEL SIMULATOR -->
+    <section class="border-r border-slate-800 flex flex-col bg-slate-950">
+      <div class="p-4 border-b border-slate-800 space-y-3">
+        <div class="flex items-center justify-between">
+          <h2 class="text-sm font-semibold uppercase tracking-wider text-slate-400">1. Channel Simulator</h2>
+          <div class="flex gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800">
+            <button onclick="setChannel('whatsapp')" id="tab-whatsapp" class="px-3 py-1 text-xs font-medium rounded-md bg-emerald-600 text-white">WhatsApp</button>
+            <button onclick="setChannel('instagram')" id="tab-instagram" class="px-3 py-1 text-xs font-medium rounded-md text-slate-300 hover:bg-slate-800">Instagram DM</button>
+            <button onclick="setChannel('meta_ad')" id="tab-meta_ad" class="px-3 py-1 text-xs font-medium rounded-md text-slate-300 hover:bg-slate-800">Meta Ad Click</button>
+          </div>
+        </div>
+
+        <!-- Seeded Returning Customers -->
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="text-xs text-slate-400">Traveler:</span>
+          <button onclick="selectCustomer('Aarav Sharma', '+919876543210', '@aarav_travels')" class="px-2.5 py-1 text-xs rounded-full bg-slate-800 hover:bg-slate-700 border border-slate-700">Aarav Sharma</button>
+          <button onclick="selectCustomer('Priya Nair', '+919820011223', '@priya.nair.lens')" class="px-2.5 py-1 text-xs rounded-full bg-slate-800 hover:bg-slate-700 border border-slate-700">Priya Nair</button>
+          <button onclick="selectCustomer('Rohan Verma', '+919911223344', '@rohan_v_squad')" class="px-2.5 py-1 text-xs rounded-full bg-slate-800 hover:bg-slate-700 border border-slate-700">Rohan Verma</button>
+          <span id="active-identity" class="ml-auto text-xs text-emerald-400 font-mono">+919876543210</span>
+        </div>
+
+        <!-- Meta Ad Campaigns (visible when Meta Ad Click tab is active) -->
+        <div id="ad-campaigns-bar" class="hidden bg-indigo-950/40 border border-indigo-800/60 rounded-lg p-2.5 space-y-1.5">
+          <div class="text-xs font-semibold text-indigo-300">Simulate Click-to-WhatsApp (CTWA) Ad:</div>
+          <div class="flex flex-wrap gap-2">
+            <button onclick="triggerAd('ctwa_ganga_rafting_20', 'Hi! I saw the 20% off Rishikesh 16km Rafting ad. Morning slots available tomorrow?')" class="px-2.5 py-1 text-xs rounded bg-indigo-600/30 hover:bg-indigo-600/50 border border-indigo-500/40">20% Off 16km Rafting</button>
+            <button onclick="triggerAd('ctwa_bungee_thrill', 'Hey! Saw your Giant Bungee ad. Can I book for 2 people this weekend?')" class="px-2.5 py-1 text-xs rounded bg-indigo-600/30 hover:bg-indigo-600/50 border border-indigo-500/40">Giant Bungee + GoPro</button>
+            <button onclick="triggerAd('ctwa_bir_tandem_sunset', 'Hi, interested in Bir Billing Sunset Tandem Paragliding!')" class="px-2.5 py-1 text-xs rounded bg-indigo-600/30 hover:bg-indigo-600/50 border border-indigo-500/40">Bir Sunset Tandem</button>
+          </div>
+        </div>
+
+        <!-- Quick Test Prompts -->
+        <div class="flex flex-wrap gap-1.5">
+          <button onclick="sendQuickPrompt('Bhai, 16km rafting chahiye kal subah 2 logon ke liye. Age 24 & 26, weight 68kg & 72kg, no health issues.')" class="px-2 py-1 text-[11px] rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300">Hinglish Rafting</button>
+          <button onclick="sendQuickPrompt('Can my 14-year-old brother (42kg) do Giant Bungee tomorrow?')" class="px-2 py-1 text-[11px] rounded bg-amber-950/40 hover:bg-amber-900/50 border border-amber-700/50 text-amber-300">14yo Bungee Guardrail</button>
+          <button onclick="sendQuickPrompt('I want to book 24km Rafting tomorrow. Age 29, weight 70kg, I have mild asthma.')" class="px-2 py-1 text-[11px] rounded bg-rose-950/40 hover:bg-rose-900/50 border border-rose-700/50 text-rose-300">Asthma Escalation</button>
+          <button onclick="sendQuickPrompt('Actually our group expanded from 6 to 9 people! Can we get a custom group discount for 16km Rafting?')" class="px-2 py-1 text-[11px] rounded bg-purple-950/40 hover:bg-purple-900/50 border border-purple-700/50 text-purple-300">Group 6->9 Discount</button>
+        </div>
+      </div>
+
+      <!-- Chat Messages -->
+      <div id="sim-chat" class="flex-1 overflow-y-auto p-4 space-y-3">
+        <div class="text-center text-xs text-slate-500 py-8">Select a traveler or send a message to start testing cross-channel memory.</div>
+      </div>
+
+      <!-- Chat Input -->
+      <form onsubmit="handleSendMessage(event)" class="p-3 border-t border-slate-800 bg-slate-900/60 flex gap-2">
+        <input id="sim-input" type="text" placeholder="Type a WhatsApp / Instagram DM message..." class="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-emerald-500" />
+        <button type="submit" class="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-sm font-medium text-white">Send</button>
+      </form>
+    </section>
+
+    <!-- RIGHT PANEL: OKGHUMO OPERATOR DESK -->
+    <section class="flex flex-col bg-slate-900/40 overflow-hidden">
+      <div class="p-4 border-b border-slate-800 flex items-center justify-between">
+        <h2 class="text-sm font-semibold uppercase tracking-wider text-slate-400">2. OkGhumo Operator Desk</h2>
+        <select id="operator-select" onchange="renderDashboard()" class="bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-200"></select>
+      </div>
+
+      <!-- Escalation Banner -->
+      <div id="escalation-banner" class="hidden mx-4 mt-3 p-3 rounded-lg bg-rose-950/60 border border-rose-700/60 text-xs space-y-1"></div>
+
+      <div class="flex-1 overflow-y-auto p-4 space-y-5">
+        <!-- Live Slot Inventory -->
+        <div>
+          <div class="flex items-center justify-between mb-2">
+            <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-400">Live Slot Inventory (Curveball Controls)</h3>
+            <button onclick="fetchDashboard()" class="text-xs text-emerald-400 hover:underline">Refresh</button>
+          </div>
+          <div id="slots-grid" class="grid grid-cols-1 md:grid-cols-2 gap-2.5"></div>
+        </div>
+
+        <!-- Live Conversations & Human Takeover -->
+        <div>
+          <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2">Live Conversations</h3>
+          <div id="conversations-list" class="space-y-3"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const API_BASE = "";
+    let currentChannel = "whatsapp";
+    let currentCustomer = { name: "Aarav Sharma", whatsapp: "+919876543210", instagram: "@aarav_travels" };
+    let pendingCtwaClid = null;
+    let dashboardData = { operators: [], slots: [], conversations: [], open_escalations: [] };
+
+    function getActiveHandle() {
+      return currentChannel === "instagram" ? currentCustomer.instagram : currentCustomer.whatsapp;
+    }
+
+    function setChannel(ch) {
+      currentChannel = ch;
+      ["whatsapp", "instagram", "meta_ad"].forEach(id => {
+        const el = document.getElementById(`tab-${id}`);
+        el.className = id === ch
+          ? "px-3 py-1 text-xs font-medium rounded-md bg-emerald-600 text-white"
+          : "px-3 py-1 text-xs font-medium rounded-md text-slate-300 hover:bg-slate-800";
+      });
+      document.getElementById("ad-campaigns-bar").classList.toggle("hidden", ch !== "meta_ad");
+      document.getElementById("active-identity").textContent = getActiveHandle();
+    }
+
+    function selectCustomer(name, whatsapp, instagram) {
+      currentCustomer = { name, whatsapp, instagram };
+      document.getElementById("active-identity").textContent = getActiveHandle();
+      renderSimulatorChat();
+    }
+
+    function triggerAd(clid, starterText) {
+      pendingCtwaClid = clid;
+      document.getElementById("sim-input").value = starterText;
+      document.getElementById("sim-input").focus();
+    }
+
+    function sendQuickPrompt(text) {
+      document.getElementById("sim-input").value = text;
+      handleSendMessage(new Event("submit"));
+    }
+
+    async function handleSendMessage(e) {
+      e.preventDefault();
+      const input = document.getElementById("sim-input");
+      const content = input.value.trim();
+      if (!content) return;
+      input.value = "";
+
+      const payload = {
+        channel: currentChannel === "instagram" ? "instagram" : "whatsapp",
+        handle_or_phone: getActiveHandle(),
+        content,
+        ctwa_clid: pendingCtwaClid,
+        customer_name: currentCustomer.name,
+      };
+      pendingCtwaClid = null;
+
+      await fetch(`${API_BASE}/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      await fetchDashboard();
+    }
+
+    async function patchSlot(slotId, remaining, status) {
+      await fetch(`${API_BASE}/slots/${slotId}/capacity`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ remaining, status }),
+      });
+      await fetchDashboard();
+    }
+
+    async function toggleTakeover(convId, newMode) {
+      await fetch(`${API_BASE}/conversations/${convId}/takeover`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: newMode }),
+      });
+      await fetchDashboard();
+    }
+
+    async function sendHumanReply(e, convId) {
+      e.preventDefault();
+      const input = document.getElementById(`human-reply-${convId}`);
+      const content = input.value.trim();
+      if (!content) return;
+      input.value = "";
+      await fetch(`${API_BASE}/conversations/${convId}/reply`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content }),
+      });
+      await fetchDashboard();
+    }
+
+    async function fetchDashboard() {
+      const res = await fetch(`${API_BASE}/dashboard`);
+      dashboardData = await res.json();
+      renderOperatorSelect();
+      renderDashboard();
+      renderSimulatorChat();
+    }
+
+    function renderOperatorSelect() {
+      const sel = document.getElementById("operator-select");
+      if (sel.options.length === 0 && dashboardData.operators.length > 0) {
+        dashboardData.operators.forEach(op => {
+          const opt = document.createElement("option");
+          opt.value = op.id;
+          opt.textContent = op.name;
+          sel.appendChild(opt);
+        });
+      }
+    }
+
+    function renderSimulatorChat() {
+      const chatEl = document.getElementById("sim-chat");
+      const conv = dashboardData.conversations.find(c => c.customer_name === currentCustomer.name);
+      if (!conv || !conv.messages || conv.messages.length === 0) {
+        chatEl.innerHTML = `<div class="text-center text-xs text-slate-500 py-8">No messages yet for ${currentCustomer.name}. Send a message below!</div>`;
+        return;
+      }
+      chatEl.innerHTML = conv.messages.map(m => {
+        const isUser = m.sender === "customer";
+        const badge = m.sender === "human_agent" ? `<span class="text-[10px] text-amber-300 font-semibold block mb-0.5">Human Operator</span>` : "";
+        return `
+          <div class="flex ${isUser ? "justify-end" : "justify-start"}">
+            <div class="max-w-[80%] rounded-xl px-3.5 py-2 text-sm ${isUser ? "bg-emerald-700 text-white" : "bg-slate-800 text-slate-100 border border-slate-700"}">
+              ${badge}
+              <div class="whitespace-pre-wrap">${m.content}</div>
+            </div>
+          </div>
+        `;
+      }).join("");
+      chatEl.scrollTop = chatEl.scrollHeight;
+    }
+
+    function renderDashboard() {
+      const opId = Number(document.getElementById("operator-select").value || 1);
+
+      // Escalation Banner
+      const escBanner = document.getElementById("escalation-banner");
+      if (dashboardData.open_escalations.length > 0) {
+        escBanner.classList.remove("hidden");
+        escBanner.innerHTML = `<div class="font-semibold text-rose-300">Open Escalations (${dashboardData.open_escalations.length})</div>` +
+          dashboardData.open_escalations.slice(0, 3).map(e =>
+            `<div class="text-rose-200/90">&bull; <b>${e.customer_name}</b>: ${e.reason}</div>`
+          ).join("");
+      } else {
+        escBanner.classList.add("hidden");
+      }
+
+      // Slots Grid
+      const slotsGrid = document.getElementById("slots-grid");
+      const opSlots = dashboardData.slots.filter(s => s.operator_id === opId).slice(0, 6);
+      slotsGrid.innerHTML = opSlots.map(s => `
+        <div class="p-3 rounded-lg bg-slate-900 border border-slate-800 flex flex-col justify-between gap-2">
+          <div class="flex items-start justify-between">
+            <div>
+              <div class="text-xs font-semibold text-slate-200">${s.activity_name}</div>
+              <div class="text-[11px] text-slate-400">${s.slot_date} &bull; ${s.start_time.slice(0,5)}</div>
+            </div>
+            <span class="px-2 py-0.5 rounded text-[11px] font-mono ${s.status === 'open' ? 'bg-emerald-500/20 text-emerald-300' : 'bg-rose-500/20 text-rose-300'}">
+              ${s.remaining}/${s.capacity} (${s.status})
+            </span>
+          </div>
+          <div class="flex gap-1.5">
+            <button onclick="patchSlot(${s.id}, ${Math.max(0, s.remaining - 1)}, '${s.status}')" class="px-2 py-1 text-[11px] rounded bg-slate-800 hover:bg-slate-700 border border-slate-700">-1 Seat</button>
+            <button onclick="patchSlot(${s.id}, 0, 'closed')" class="px-2 py-1 text-[11px] rounded bg-amber-950/60 hover:bg-amber-900/60 border border-amber-700/50 text-amber-300">Close Slot</button>
+            <button onclick="patchSlot(${s.id}, 0, 'weather_cancelled')" class="px-2 py-1 text-[11px] rounded bg-rose-950/60 hover:bg-rose-900/60 border border-rose-700/50 text-rose-300">Weather Cancel</button>
+          </div>
+        </div>
+      `).join("");
+
+      // Conversations List
+      const convList = document.getElementById("conversations-list");
+      convList.innerHTML = dashboardData.conversations.map(c => {
+        const isHuman = c.mode === "human";
+        const lastMsg = c.messages && c.messages.length ? c.messages[c.messages.length - 1].content : "No messages";
+        return `
+          <div class="p-3 rounded-lg bg-slate-900 border ${isHuman ? 'border-amber-500/60' : 'border-slate-800'} space-y-2">
+            <div class="flex items-center justify-between">
+              <div class="flex items-center gap-2">
+                <span class="text-xs font-semibold text-slate-200">${c.customer_name}</span>
+                <span class="px-1.5 py-0.5 rounded text-[10px] bg-slate-800 text-slate-300 uppercase">${c.channel}</span>
+                <span class="px-1.5 py-0.5 rounded text-[10px] ${isHuman ? 'bg-amber-500/20 text-amber-300' : 'bg-emerald-500/20 text-emerald-300'}">${c.mode.toUpperCase()}</span>
+              </div>
+              <button onclick="toggleTakeover(${c.id}, '${isHuman ? 'ai' : 'human'}')" class="px-2.5 py-1 text-xs rounded font-medium ${isHuman ? 'bg-emerald-600 hover:bg-emerald-500 text-white' : 'bg-amber-600 hover:bg-amber-500 text-white'}">
+                ${isHuman ? 'Hand Back to AI' : 'Take Over'}
+              </button>
+            </div>
+            <div class="text-xs text-slate-400 truncate">${lastMsg}</div>
+            ${isHuman ? `
+              <form onsubmit="sendHumanReply(event, ${c.id})" class="flex gap-2 pt-1">
+                <input id="human-reply-${c.id}" type="text" placeholder="Reply as human operator..." class="flex-1 bg-slate-950 border border-slate-700 rounded px-2.5 py-1 text-xs" />
+                <button type="submit" class="px-3 py-1 rounded bg-amber-600 hover:bg-amber-500 text-xs font-medium text-white">Send</button>
+              </form>
+            ` : ''}
+          </div>
+        `;
+      }).join("");
+    }
+
+    fetchDashboard();
+    setInterval(fetchDashboard, 5000);
+  </script>
+</body>
+</html>

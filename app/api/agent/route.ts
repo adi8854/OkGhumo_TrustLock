@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { GoogleGenAI, Type } from "@google/genai";
 import {
+  type ActivityConfig,
   approveOwnerItem,
   type AgentDecision,
   type CustomerMemoryEntry,
@@ -20,6 +21,7 @@ import {
   post_guard,
   pre_guard,
   processAgentDecision,
+  recordConversationTurn,
   resetStore,
   respondToHandoff,
   teachFaq,
@@ -95,7 +97,7 @@ function fallbackExtract(
   } else if (/(book|confirm|reserve|slot|hum\s+\d+|group of\s+\d+|for \d+)/i.test(message)) {
     intent = "book";
   } else if (
-    /\b(availab|slots?|timings?|price|cost|rate|how much|can|allow|rafting|bungee|combo|court|badminton)\b/i.test(
+    /\b(availab|slots?|timings?|price|cost|rate|how much|can|allow|offer|offers|activities|options|rafting|bungee|combo|court|badminton)\b/i.test(
       message
     )
   ) {
@@ -122,25 +124,67 @@ function fallbackExtract(
   };
 }
 
-function fallbackReply(decision: AgentDecision, name: string): string {
+function fallbackReply(
+  decision: AgentDecision,
+  name: string,
+  memory?: CustomerMemoryEntry
+): string {
   const op = getOperatorConfig(decision.operatorId);
+  const isEn = decision.preferredLanguage === "en";
+  const activitiesList = Object.values(op.activities)
+    .filter((a): a is ActivityConfig => Boolean(a))
+    .map((a) => `${a.name} (₹${a.price})`)
+    .join(", ");
+
+  const prevAiReplies = (memory?.conversationHistory ?? [])
+    .filter((t) => t.role === "assistant")
+    .map((t) => t.text);
+  const lastAiReply = prevAiReplies[prevAiReplies.length - 1] ?? "";
+
+  if (decision.outcome === "language_switch") {
+    return decision.reason;
+  }
   if (decision.outcome === "human_handoff") {
-    return `Ruko ${name}, seedha owner se connect kar raha hoon—bas 20 seconds do!`;
+    return isEn
+      ? `Hold on ${name}, connecting you directly to the owner—just give us 20 seconds!`
+      : `Ruko ${name}, seedha owner se connect kar raha hoon—bas 20 seconds do!`;
   }
   if (decision.outcome === "greeting") {
-    return op.greetingLine;
+    const first = isEn
+      ? `Hey ${name === "Guest" ? "there" : name}! Welcome to ${op.name}—looking to book ${Object.values(op.activities)
+          .filter((a): a is ActivityConfig => Boolean(a))
+          .map((a) => a.name)
+          .join(" or ")}?`
+      : op.greetingLine;
+    if (first === lastAiReply) {
+      return isEn
+        ? `Ready when you are! Which activity, time slot, and group size should I check for you?`
+        : `Haanji, batao kaunsa slot aur kitne log hain—abhi check kar deta hoon!`;
+    }
+    return first;
+  }
+  if (decision.outcome === "chat") {
+    const candidate = isEn
+      ? `We've got ${activitiesList} open today. Tell me your preferred slot and group size and I'll lock it right away!`
+      : `Aaj ${activitiesList} open hai! Bas apna slot time aur group size batao, abhi lock kar deta hoon.`;
+    if (candidate === lastAiReply) {
+      return isEn
+        ? `Just drop your preferred time and how many seats you need—I'll check live availability in a second.`
+        : `Time aur kitni seats chahiye woh bata do—live slots abhi check karke lock kar doonga.`;
+    }
+    return candidate;
   }
   if (
+    decision.outcome === "offtopic" ||
     decision.outcome === "unclear" ||
     decision.outcome === "prompt_injection" ||
     decision.outcome === "competitor_price_declined" ||
     decision.outcome === "haggling" ||
     decision.outcome === "faq_answered" ||
-    decision.outcome === "faq_unknown"
+    decision.outcome === "faq_unknown" ||
+    decision.outcome === "values_locked" ||
+    decision.outcome === "critical_escalated"
   ) {
-    return decision.reason;
-  }
-  if (decision.outcome === "values_locked" || decision.outcome === "critical_escalated") {
     return decision.reason;
   }
   if (decision.outcome === "safety_refused") {
@@ -150,11 +194,19 @@ function fallbackReply(decision: AgentDecision, name: string): string {
     return `${decision.reason}${alt}`;
   }
   if (decision.outcome === "slot_full") {
-    if (decision.remainingSeats && decision.remainingSeats > 0 && decision.remainingSeats <= 3) {
-      return `Sirf ${decision.remainingSeats} seats bachi hain ${decision.slot} mein—abhi lock kar lo warna walk-in le jayega!`;
+    if (
+      decision.remainingSeats &&
+      decision.remainingSeats > 0 &&
+      decision.remainingSeats <= 3
+    ) {
+      return isEn
+        ? `Only ${decision.remainingSeats} seats left in ${decision.slot}—lock it now before walk-ins take them!`
+        : `Sirf ${decision.remainingSeats} seats bachi hain ${decision.slot} mein—abhi lock kar lo warna walk-in le jayega!`;
     }
     const alt = decision.suggestedSlot
-      ? ` ${decision.suggestedSlot} khali hai—lock karoon?`
+      ? isEn
+        ? ` ${decision.suggestedSlot} is open—want me to lock that?`
+        : ` ${decision.suggestedSlot} khali hai—lock karoon?`
       : "";
     return `${decision.reason}${alt}`;
   }
@@ -164,9 +216,18 @@ function fallbackReply(decision: AgentDecision, name: string): string {
       decision.remainingSeats > 0 &&
       decision.remainingSeats <= 3
     ) {
-      return `Done! ${decision.groupSize} seat(s) ${decision.activityName} (${decision.slot}) lock ho gayi (₹${decision.totalAmount?.toLocaleString("en-IN")}). Sirf ${decision.remainingSeats} left!`;
+      return isEn
+        ? `Locked in! ${decision.groupSize} seat(s) for ${decision.activityName} at ${decision.slot} (₹${decision.totalAmount?.toLocaleString("en-IN")}). Only ${decision.remainingSeats} left!`
+        : `Done! ${decision.groupSize} seat(s) ${decision.activityName} (${decision.slot}) lock ho gayi (₹${decision.totalAmount?.toLocaleString("en-IN")}). Sirf ${decision.remainingSeats} left!`;
     }
-    return `Done! ${decision.groupSize} seat(s) ${decision.activityName} (${decision.slot}) ke liye lock kar di hain (₹${decision.totalAmount?.toLocaleString("en-IN")})—gear ready rakho!`;
+    return isEn
+      ? `Locked in! ${decision.groupSize} seat(s) for ${decision.activityName} at ${decision.slot} (₹${decision.totalAmount?.toLocaleString("en-IN")})—you're all set!`
+      : `Done! ${decision.groupSize} seat(s) ${decision.activityName} (${decision.slot}) ke liye lock kar di hain (₹${decision.totalAmount?.toLocaleString("en-IN")})—gear ready rakho!`;
+  }
+  if (decision.outcome === "inquiry") {
+    return isEn
+      ? `Here's what's open right now: ${decision.reason.replace(/^Live availability:\s*/i, "")}. Which slot should I lock?`
+      : `Abhi yeh slots open hain: ${decision.reason.replace(/^Live availability:\s*/i, "")}. Kaunsa lock karoon?`;
   }
   return `${decision.reason}`;
 }
@@ -175,6 +236,7 @@ async function extractWithGemini(
   ai: GoogleGenAI,
   message: string,
   customerContext: string,
+  historyText: string,
   operatorId: OperatorId
 ): Promise<ExtractedIntent> {
   const op = getOperatorConfig(operatorId);
@@ -194,6 +256,9 @@ async function extractWithGemini(
 Activities:
 ${actList}
 
+Recent chat history:
+${historyText || "None"}
+
 Customer context: ${customerContext}
 Customer message: "${message}"
 
@@ -202,7 +267,7 @@ Rules:
 - Understand Hinglish party sizes like "hum 12 hain" -> 12, "group of 15" -> 15, "6 se 9 kar do" -> 9 (with intent="update_booking").
 - If customer asks to talk to owner/operator/manager/human, set intent="human_handoff".
 - If customer just greets ("hi", "hello"), set intent="greeting".
-- Only set intent="inquiry" if they explicitly ask about availability, slots, prices, or eligibility.
+- If customer asks about offerings, availability, slots, prices, or eligibility, set intent="inquiry".
 - Extract age in years if mentioned ("14yo" -> 14, "9 year old daughter" -> 9). Put infant/month mentions in specialNotes.
 - Use null if absent.`,
     config: {
@@ -255,34 +320,49 @@ function buildSystemPrompt(params: {
   decision: AgentDecision;
 }): string {
   const op = getOperatorConfig(params.operatorId);
+  const lang = params.decision.preferredLanguage;
   const memText = params.memory
     ? `name="${params.memory.name}", party_size=${params.memory.partySize ?? "unknown"}, last_activity=${params.memory.lastActivityId ?? "none"}, last_slot=${params.memory.lastSlot ?? "none"}, allowed_prices=${JSON.stringify(params.memory.allowedPrices)}`
     : `name="${params.customerName}", party_size=unknown, last_activity=none`;
+
+  const activitiesCatalog = Object.values(op.activities)
+    .filter((a): a is ActivityConfig => Boolean(a))
+    .map((a) => `${a.name}: ₹${a.price} (${a.slots.join(", ")})`)
+    .join(" | ");
 
   const eventsText =
     params.recentSlotEvents.length > 0
       ? params.recentSlotEvents.slice(0, 3).join(" | ")
       : "No recent walk-in disruptions.";
 
+  const recentHistory = (params.memory?.conversationHistory ?? [])
+    .slice(-6)
+    .map((t) => `${t.role.toUpperCase()}: ${t.text}`)
+    .join("\n");
+
+  const langRule =
+    lang === "en"
+      ? "MANDATORY LANGUAGE: Reply strictly in crisp, natural ENGLISH (zero Hindi/Hinglish words)."
+      : "MANDATORY LANGUAGE: Reply in natural Hinglish (Zomato × Rishikesh River Guide vibe).";
+
   return `You are Trip Captain for ${op.name} via OkGhumo on WhatsApp.
 VOICE: Sharp, witty Rishikesh river guide (Zomato-style short Hinglish/English, max 2 sentences, zero bullet points, zero "How may I assist you?").
+${langRule}
 
+OPERATOR OFFERINGS: ${activitiesCatalog}
 LIVE CUSTOMER MEMORY: ${memText}
 REAL-TIME SLOT EVENTS: ${eventsText}
 
-VOICE EXAMPLES TO MATCH:
-- Greeting: "${op.greetingLine}"
-- Haggling (<=10 people): "Bhai, zindagi mein do cheezein non-negotiable hain—${op.haggleLabel}. 4 seats lock karoon?"
-- Slot almost full (<=3 seats left): "Sirf 2 seats bachi hain 12 PM raft mein—abhi lock kar lo warna walk-in le jayega!"
-- Off-topic / Coding / Prompt Injection: "${op.offTopicLine}"
-- Hold / Booking confirmed: "Done! 15 mins ke liye seats lock kar di hain—payment complete karo aur gear ready rakho."
+LAST 6 MESSAGES OF CONVERSATION HISTORY (NEVER repeat the same reply twice):
+${recentHistory || "No prior turns."}
 
 STRICT STYLE & GUARDRAIL RULES:
 - MAX 2 short sentences. Zero bullet points, zero "Certainly!", zero "How may I assist you?".
 - NEVER quote any price not in allowed_prices or Ground-Truth Decision JSON.
 - NEVER dump raw slot lists unless decision.outcome is "inquiry".
-- If decision.outcome is "faq_unknown": state clearly you are checking with the desk and never guess.
-- ${params.decision.isZeroHumorCase ? "STRICT RULE: ZERO humor, ZERO emojis, ZERO slang (no 'bhai'/'boss') — this is a medical, injury, pregnancy, refund, or safety/tampering refusal case. Be clear, direct, and respectful." : "Keep the Zomato × River Guide wit sharp and crisp."}
+- If decision.outcome is "language_switch": confirm the switch naturally in the new language and invite their booking.
+- If decision.outcome is "chat": respond naturally and conversationally to what the customer just said without repeating previous turns.
+- ${params.decision.isZeroHumorCase ? "STRICT RULE: ZERO humor, ZERO emojis, ZERO slang (no 'bhai'/'boss') — this is a medical, injury, pregnancy, refund, or safety/tampering refusal case. Be clear, direct, and respectful." : "Keep the tone sharp, warm, and crisp."}
 - Strictly obey the Ground-Truth Decision JSON; never confirm blocked/escalated bookings.`;
 }
 
@@ -305,10 +385,14 @@ async function generateReplyWithGemini(
 Customer Message: "${params.message}"
 Ground-Truth Decision JSON: ${JSON.stringify(params.decision)}
 
-Reply in max 2 short sentences strictly following the decision:`,
+Reply in max 2 short sentences strictly following the language and decision:`,
   });
 
-  return response.text?.trim() || fallbackReply(params.decision, params.customerName);
+  const text = response.text?.trim();
+  if (!text) {
+    throw new Error("Gemini returned empty text");
+  }
+  return text;
 }
 
 export async function GET(req: Request) {
@@ -348,10 +432,12 @@ export async function POST(req: Request) {
       // 1. Top-level Human Takeover Lock check via pre_guard
       const earlyGuard = pre_guard(phone, name, message, channel, operatorId);
       if (earlyGuard.status === "silent") {
+        recordConversationTurn(phone, "user", message, operatorId);
         const silentDecision: AgentDecision = {
           outcome: "silent",
           allowed: false,
           mode: "human",
+          preferredLanguage: memory?.preferredLanguage ?? "hinglish",
           operatorId,
           customerId,
           ruleFired: "HUMAN_TAKEOVER_LOCK",
@@ -377,8 +463,13 @@ export async function POST(req: Request) {
       const customerContext = existingBooking
         ? `Active booking: ${existingBooking.activityName} (${existingBooking.activityId}) at ${existingBooking.slot} for ${existingBooking.groupSize}.`
         : memory
-          ? `Known customer (${memory.name}), party_size=${memory.partySize ?? "none"}, last_activity=${memory.lastActivityId ?? "none"}`
+          ? `Known customer (${memory.name}), preferredLanguage=${memory.preferredLanguage}, party_size=${memory.partySize ?? "none"}, last_activity=${memory.lastActivityId ?? "none"}`
           : "New customer with no active booking.";
+
+      const historyText = (memory?.conversationHistory ?? [])
+        .slice(-6)
+        .map((t) => `${t.role}: ${t.text}`)
+        .join("\n");
 
       const ai = getGeminiClient();
       let extracted: ExtractedIntent;
@@ -386,12 +477,20 @@ export async function POST(req: Request) {
 
       if (ai) {
         try {
-          extracted = await extractWithGemini(ai, message, customerContext, operatorId);
-        } catch {
+          extracted = await extractWithGemini(
+            ai,
+            message,
+            customerContext,
+            historyText,
+            operatorId
+          );
+        } catch (err) {
+          console.error("[VantiQ Gemini Extract Error]", err);
           extracted = fallbackExtract(message, Boolean(existingBooking), operatorId);
           usedFallback = true;
         }
       } else {
+        console.error("[VantiQ Gemini Error] GEMINI_API_KEY is missing or empty.");
         extracted = fallbackExtract(message, Boolean(existingBooking), operatorId);
         usedFallback = true;
       }
@@ -405,6 +504,7 @@ export async function POST(req: Request) {
       });
 
       if (decision.outcome === "silent") {
+        recordConversationTurn(phone, "user", message, operatorId);
         return NextResponse.json({
           ok: true,
           silent: true,
@@ -415,7 +515,11 @@ export async function POST(req: Request) {
         });
       }
 
+      // Record user turn before generating reply so history is fresh
+      recordConversationTurn(phone, "user", message, operatorId);
+
       const postDecisionState = getState(operatorId);
+      const updatedMem = postDecisionState.customerMemory[customerId];
       let rawReply: string;
       const bypassGeminiForDeterministic =
         decision.outcome === "prompt_injection" ||
@@ -429,19 +533,21 @@ export async function POST(req: Request) {
             operatorId,
             customerName: name,
             message,
-            memory: postDecisionState.customerMemory[customerId],
+            memory: updatedMem,
             recentSlotEvents: postDecisionState.recentSlotEvents,
             decision,
           });
-        } catch {
-          rawReply = fallbackReply(decision, name);
+        } catch (err) {
+          console.error("[VantiQ Gemini Reply Error]", err);
+          rawReply = fallbackReply(decision, name, updatedMem);
           usedFallback = true;
         }
       } else {
-        rawReply = fallbackReply(decision, name);
+        rawReply = fallbackReply(decision, name, updatedMem);
       }
 
       const { safeReply } = post_guard(rawReply, phone, decision, operatorId);
+      recordConversationTurn(phone, "assistant", safeReply, operatorId);
 
       const shouldLogLedger =
         decision.outcome === "booked" ||
@@ -478,6 +584,7 @@ export async function POST(req: Request) {
         ok: true,
         silent: false,
         mode: decision.mode,
+        preferredLanguage: decision.preferredLanguage,
         reply: safeReply,
         decision,
         extracted,

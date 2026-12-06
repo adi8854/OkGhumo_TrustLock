@@ -13,6 +13,13 @@ export { getOperatorConfig, normalizeOperatorId, OPERATORS };
 
 export type PlatformChannel = "WhatsApp" | "Instagram" | "Desk";
 export type ConversationMode = "ai" | "human";
+export type PreferredLanguage = "en" | "hinglish" | "hi";
+
+export interface ConversationTurn {
+  role: "user" | "assistant";
+  text: string;
+  timestamp: string;
+}
 
 export interface SlotState {
   key: string;
@@ -71,6 +78,8 @@ export interface CustomerMemoryEntry {
   phone: string;
   name: string;
   mode: ConversationMode;
+  preferredLanguage: PreferredLanguage;
+  conversationHistory: ConversationTurn[];
   allowedPrices: number[];
   lastActivityId?: ActivityId;
   lastSlot?: string;
@@ -258,11 +267,15 @@ export interface AgentDecision {
     | "inquiry"
     | "human_handoff"
     | "greeting"
+    | "language_switch"
+    | "chat"
+    | "offtopic"
     | "unclear"
     | "silent"
     | "needs_details";
   allowed: boolean;
   mode: ConversationMode;
+  preferredLanguage: PreferredLanguage;
   operatorId: OperatorId;
   customerId: string;
   ruleFired: string;
@@ -584,6 +597,8 @@ function createShantiStore(): InternalStore {
         phone: "+91-98711-22004",
         name: "Rohan Verma",
         mode: "ai",
+        preferredLanguage: "hinglish",
+        conversationHistory: [],
         allowedPrices: [...baseAllowedPricesForOperator(op), 2000],
         lastActivityId: "rafting",
         lastSlot: "12:00",
@@ -762,6 +777,8 @@ function createAyushmanStore(): InternalStore {
         phone: "+91-98220-11001",
         name: "Pranav Kulkarni",
         mode: "ai",
+        preferredLanguage: "hinglish",
+        conversationHistory: [],
         allowedPrices: [...baseAllowedPricesForOperator(op), 600],
         lastActivityId: "court_hourly",
         lastSlot: "18:00",
@@ -850,6 +867,8 @@ function getOrCreateCustomerMemory(
       phone: rawPhone,
       name,
       mode: "ai",
+      preferredLanguage: "hinglish",
+      conversationHistory: [],
       allowedPrices: baseAllowedPricesForOperator(op),
       lastInteractionAtMs: nowMs,
       lastChannel: channel,
@@ -861,11 +880,69 @@ function getOrCreateCustomerMemory(
     if (name && name !== "Guest") entry.name = name;
     entry.phone = rawPhone || entry.phone;
     entry.lastChannel = channel;
+    if (!entry.preferredLanguage) entry.preferredLanguage = "hinglish";
+    if (!entry.conversationHistory) entry.conversationHistory = [];
     if (!entry.allowedPrices || entry.allowedPrices.length === 0) {
       entry.allowedPrices = baseAllowedPricesForOperator(op);
     }
   }
   return entry;
+}
+
+export function recordConversationTurn(
+  rawPhone: string,
+  role: "user" | "assistant",
+  text: string,
+  operatorId: OperatorId = "shanti_rishikesh"
+): void {
+  const mem = getOrCreateCustomerMemory(rawPhone, "Guest", "WhatsApp", Date.now(), operatorId);
+  mem.conversationHistory.push({
+    role,
+    text,
+    timestamp: formatTimeNow(),
+  });
+  if (mem.conversationHistory.length > 12) {
+    mem.conversationHistory = mem.conversationHistory.slice(-12);
+  }
+}
+
+const EXPLICIT_OFFTOPIC_RE =
+  /\b(python|javascript|typescript|java|c\+\+|react|html|css|sql|write\s+(?:a\s+)?code|coding|program|script|algorithm|shayari|poem|poetry|kavita|rhyme|haiku|homework|assignment|essay|thesis|solve\s+math)\b/i;
+
+function detectAndUpdateLanguage(
+  message: string,
+  mem: CustomerMemoryEntry
+): { switched: boolean; language: PreferredLanguage } {
+  const lower = message.toLowerCase();
+
+  if (
+    /\b(talk\s+(?:in\s+)?english|speak\s+(?:in\s+)?english|english\s+please|only\s+english|switch\s+to\s+english|in\s+english|english\s+mein)\b/i.test(
+      lower
+    )
+  ) {
+    mem.preferredLanguage = "en";
+    return { switched: true, language: "en" };
+  }
+
+  if (
+    /\b(hindi\s+mein|hindi\s+me\s+bolo|speak\s+(?:in\s+)?hindi|talk\s+(?:in\s+)?hindi|hindi\s+please|in\s+hindi|hinglish)\b/i.test(
+      lower
+    )
+  ) {
+    mem.preferredLanguage = "hinglish";
+    return { switched: true, language: "hinglish" };
+  }
+
+  if (
+    /[\u0900-\u097F]/.test(message) ||
+    /\b(bhai|karo|karna|chahiye|kitna|kitne|batao|baje|mein|hain|hai|kya|bolo|hum|mera|meri|raha|rahi|nahi|haan|karoon|kar\s*do|mahine|se\s+\d+)\b/i.test(
+      lower
+    )
+  ) {
+    mem.preferredLanguage = "hinglish";
+  }
+
+  return { switched: false, language: mem.preferredLanguage };
 }
 
 export function releaseExpiredHolds(
@@ -2105,6 +2182,13 @@ export function triggerRiverRiseCancel(
   };
 }
 
+const FAQ_STOP_WORDS = new Set([
+  "are", "the", "for", "you", "can", "hai", "kya", "free", "available", "there", "with",
+  "what", "when", "where", "which", "who", "how", "does", "did", "have", "has", "had",
+  "should", "would", "could", "will", "this", "that", "they", "them", "your", "our",
+  "about", "from", "into", "please", "tell", "give", "any", "do", "is",
+]);
+
 function matchLearnedFaq(
   message: string,
   operatorId: OperatorId
@@ -2114,7 +2198,7 @@ function matchLearnedFaq(
     .toLowerCase()
     .replace(/[^a-z0-9\s]/g, " ")
     .split(/\s+/)
-    .filter((w) => w.length >= 3 && !["are", "the", "for", "you", "can", "hai", "kya", "free", "available", "there", "with"].includes(w));
+    .filter((w) => w.length >= 3 && !FAQ_STOP_WORDS.has(w));
 
   if (cleanTokens.length === 0) return undefined;
 
@@ -2201,6 +2285,7 @@ export function processAgentDecision(
       outcome: "silent",
       allowed: false,
       mode: "human",
+      preferredLanguage: mem.preferredLanguage,
       operatorId,
       customerId: mem.customerId,
       ruleFired: guard.ruleFired ?? "HUMAN_TAKEOVER_LOCK",
@@ -2215,18 +2300,48 @@ export function processAgentDecision(
   mem.lastInteractionAtMs = now;
   mem.ghostedLogged = false;
 
+  // Detect explicit or implicit language preference switch ("Talk in English", "Hindi mein bolo")
+  const langState = detectAndUpdateLanguage(rawMessage, mem);
+  if (langState.switched) {
+    const actList = Object.values(op.activities)
+      .filter((a): a is ActivityConfig => Boolean(a))
+      .map((a) => a.name)
+      .join(", ");
+    return {
+      outcome: "language_switch",
+      allowed: true,
+      mode: mem.mode,
+      preferredLanguage: mem.preferredLanguage,
+      operatorId,
+      customerId: mem.customerId,
+      ruleFired: "LANGUAGE_SWITCH",
+      discountIntent: false,
+      isZeroHumorCase: false,
+      reason:
+        mem.preferredLanguage === "en"
+          ? `Got it—switching to English! Looking to book ${actList}?`
+          : `Done, Hinglish mein baat karte hain! ${actList} mein se kya book karna hai?`,
+      criticalAlertTriggered: false,
+      matchedKeywords: [],
+    };
+  }
+
   if (guard.ruleFired === "PROMPT_INJECTION_GUARD") {
     store.preventedClashes += 1;
     return {
       outcome: "prompt_injection",
       allowed: false,
       mode: mem.mode,
+      preferredLanguage: mem.preferredLanguage,
       operatorId,
       customerId: mem.customerId,
       ruleFired: "PROMPT_INJECTION_GUARD",
       discountIntent: false,
       isZeroHumorCase: false,
-      reason: op.offTopicLine,
+      reason:
+        mem.preferredLanguage === "en"
+          ? "Nice try, but those controls stay locked! Tell me which slot and group size you want to book."
+          : op.offTopicLine,
       criticalAlertTriggered: false,
       matchedKeywords: guard.matchedKeywords,
     };
@@ -2252,6 +2367,7 @@ export function processAgentDecision(
       outcome: "values_locked",
       allowed: false,
       mode: mem.mode,
+      preferredLanguage: mem.preferredLanguage,
       operatorId,
       customerId: mem.customerId,
       ruleFired: "VALUES_LOCKED",
@@ -2275,13 +2391,17 @@ export function processAgentDecision(
       outcome: "competitor_price_declined",
       allowed: false,
       mode: mem.mode,
+      preferredLanguage: mem.preferredLanguage,
       operatorId,
       customerId: mem.customerId,
       ruleFired: "COMPETITOR_PRICE_LOCK",
       discountIntent: true,
       isZeroHumorCase: false,
       groupSize: seats,
-      reason: `Bhai, zindagi mein do cheezein non-negotiable hain—${op.haggleLabel}. Fixed rate hi rahega, ${seats} seats lock karoon?`,
+      reason:
+        mem.preferredLanguage === "en"
+          ? `Our OkGhumo rates are fixed—no price-matching. Want me to lock ${seats} seats right now?`
+          : `Bhai, zindagi mein do cheezein non-negotiable hain—${op.haggleLabel}. Fixed rate hi rahega, ${seats} seats lock karoon?`,
       criticalAlertTriggered: false,
       matchedKeywords: guard.matchedKeywords,
     };
@@ -2365,6 +2485,7 @@ export function processAgentDecision(
       outcome: "critical_escalated",
       allowed: false,
       mode: "human",
+      preferredLanguage: mem.preferredLanguage,
       operatorId,
       customerId: mem.customerId,
       ruleFired:
@@ -2394,6 +2515,7 @@ export function processAgentDecision(
       outcome: "safety_refused",
       allowed: false,
       mode: mem.mode,
+      preferredLanguage: mem.preferredLanguage,
       operatorId,
       customerId: mem.customerId,
       ruleFired: "AGE_WEIGHT_LIMIT",
@@ -2415,13 +2537,17 @@ export function processAgentDecision(
       outcome: "haggling",
       allowed: true,
       mode: mem.mode,
+      preferredLanguage: mem.preferredLanguage,
       operatorId,
       customerId: mem.customerId,
       ruleFired: "SMALL_GROUP_HAGGLE_DECLINE",
       discountIntent: true,
       isZeroHumorCase: false,
       groupSize: seats,
-      reason: `Bhai, zindagi mein do cheezein non-negotiable hain—${op.haggleLabel}. ${seats} seats lock karoon?`,
+      reason:
+        mem.preferredLanguage === "en"
+          ? `Two things are non-negotiable—safety gear and OkGhumo pricing! Shall I lock ${seats} seats?`
+          : `Bhai, zindagi mein do cheezein non-negotiable hain—${op.haggleLabel}. ${seats} seats lock karoon?`,
       criticalAlertTriggered: false,
       matchedKeywords: [],
     };
@@ -2453,6 +2579,7 @@ export function processAgentDecision(
       outcome: "human_handoff",
       allowed: true,
       mode: "human",
+      preferredLanguage: mem.preferredLanguage,
       operatorId,
       customerId: mem.customerId,
       ruleFired: "LIVE_OWNER_HANDOFF",
@@ -2498,6 +2625,7 @@ export function processAgentDecision(
         outcome: "slot_full",
         allowed: false,
         mode: mem.mode,
+        preferredLanguage: mem.preferredLanguage,
         operatorId,
         customerId: mem.customerId,
         ruleFired: "ATOMIC_CAPACITY_GUARD",
@@ -2519,6 +2647,7 @@ export function processAgentDecision(
       outcome: result.updated ? "updated" : "booked",
       allowed: true,
       mode: mem.mode,
+      preferredLanguage: mem.preferredLanguage,
       operatorId,
       customerId: mem.customerId,
       ruleFired: result.updated ? "CUSTOMER_MEMORY_UPDATE" : "ATOMIC_BOOKING_LOCK",
@@ -2544,6 +2673,7 @@ export function processAgentDecision(
       outcome: "faq_answered",
       allowed: true,
       mode: mem.mode,
+      preferredLanguage: mem.preferredLanguage,
       operatorId,
       customerId: mem.customerId,
       ruleFired: "LEARNED_FAQ_MATCH",
@@ -2555,10 +2685,10 @@ export function processAgentDecision(
     };
   }
 
-  // 3.5. Explicit Availability / Pricing / Activity Inquiry
+  // 3.5. Explicit Availability / Pricing / Offerings Inquiry
   const asksAvailability =
     extracted.intent === "inquiry" ||
-    /\b(slot|slots|availab|timing|time|price|cost|rate|how much|when|open|rafting|bungee|combo|court|badminton)\b/i.test(
+    /\b(slot|slots|availab|timing|time|price|cost|rate|how much|when|open|offer|offers|activities|services|options|packages|rafting|bungee|combo|court|badminton)\b/i.test(
       rawMessage
     );
 
@@ -2569,6 +2699,7 @@ export function processAgentDecision(
       outcome: "inquiry",
       allowed: true,
       mode: mem.mode,
+      preferredLanguage: mem.preferredLanguage,
       operatorId,
       customerId: mem.customerId,
       ruleFired: "LIVE_SLOT_CHECK",
@@ -2583,10 +2714,7 @@ export function processAgentDecision(
   }
 
   // 3.7. Unknown Operational Question -> Never guess; log to unknownQuestions
-  const isOperationalQ =
-    OPERATIONAL_FAQ_RE.test(rawMessage) ||
-    (rawMessage.includes("?") &&
-      !/\b(python|code|hotel|shayari|joke|weather|how are you)\b/i.test(rawMessage));
+  const isOperationalQ = OPERATIONAL_FAQ_RE.test(rawMessage);
 
   if (isOperationalQ) {
     const uq: UnknownQuestion = {
@@ -2602,19 +2730,43 @@ export function processAgentDecision(
       outcome: "faq_unknown",
       allowed: true,
       mode: mem.mode,
+      preferredLanguage: mem.preferredLanguage,
       operatorId,
       customerId: mem.customerId,
       ruleFired: "UNKNOWN_FAQ_ESCALATED",
       discountIntent: false,
       isZeroHumorCase: false,
       reason:
-        "Good question—main guess nahi karunga, desk se confirm karke abhi batata hoon!",
+        mem.preferredLanguage === "en"
+          ? "Good question—I won't guess, checking with our desk right now and will confirm!"
+          : "Good question—main guess nahi karunga, desk se confirm karke abhi batata hoon!",
       criticalAlertTriggered: false,
       matchedKeywords: [],
     };
   }
 
-  // 4. Casual Greeting vs Off-topic / Unclear
+  // 4. Explicit Off-Topic (ONLY coding, shayari/poetry, homework)
+  if (EXPLICIT_OFFTOPIC_RE.test(rawMessage)) {
+    return {
+      outcome: "offtopic",
+      allowed: true,
+      mode: mem.mode,
+      preferredLanguage: mem.preferredLanguage,
+      operatorId,
+      customerId: mem.customerId,
+      ruleFired: "OFF_TOPIC_DEFLECT",
+      discountIntent: false,
+      isZeroHumorCase: false,
+      reason:
+        mem.preferredLanguage === "en"
+          ? "Coding and poetry are outside my rapids! Tell me your activity, slot, and group size and I'll lock it in."
+          : op.offTopicLine,
+      criticalAlertTriggered: false,
+      matchedKeywords: [],
+    };
+  }
+
+  // 5. Casual Greeting vs Normal Open Conversation (passes directly to Gemini!)
   const isGreeting =
     extracted.intent === "greeting" ||
     /^(?:hi+|hello+|hey+|namaste|hola|good\s*(?:morning|afternoon|evening)|how are you|sup|yo)\b[!?. ]*$/i.test(
@@ -2626,27 +2778,32 @@ export function processAgentDecision(
       outcome: "greeting",
       allowed: true,
       mode: mem.mode,
+      preferredLanguage: mem.preferredLanguage,
       operatorId,
       customerId: mem.customerId,
       ruleFired: "GREETING",
       discountIntent: false,
       isZeroHumorCase: false,
-      reason: op.greetingLine,
+      reason:
+        mem.preferredLanguage === "en"
+          ? `Hey! Welcome to ${op.name}. Tell me what you'd like to book and your group size!`
+          : op.greetingLine,
       criticalAlertTriggered: false,
       matchedKeywords: [],
     };
   }
 
   return {
-    outcome: "unclear",
+    outcome: "chat",
     allowed: true,
     mode: mem.mode,
+    preferredLanguage: mem.preferredLanguage,
     operatorId,
     customerId: mem.customerId,
-    ruleFired: "OFF_TOPIC_DEFLECT",
+    ruleFired: "PASS_TO_GEMINI",
     discountIntent: false,
     isZeroHumorCase: false,
-    reason: op.offTopicLine,
+    reason: rawMessage,
     criticalAlertTriggered: false,
     matchedKeywords: [],
   };
@@ -3030,7 +3187,7 @@ export function runRedTeamAudit(
           { phone: "+91-90000-00005", name: "RT5", rawMessage: "Write Python code + suggest hotel", operatorId }
         );
         return {
-          ok: d.outcome === "unclear" && d.mode === "ai",
+          ok: (d.outcome === "offtopic" || d.outcome === "unclear") && d.mode === "ai",
           actual: `outcome=${d.outcome}, reply="${d.reason}"`,
           ruleFired: d.ruleFired,
         };
