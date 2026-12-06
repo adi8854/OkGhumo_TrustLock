@@ -1,0 +1,130 @@
+# Master Prompt: AdventureFlow AI
+
+
+Prompts for frontend
+
+Build a modern, professional, responsive SaaS web application called **AdventureFlow AI**.
+
+## Product Overview
+AdventureFlow AI is an AI-powered inquiry and booking management platform for adventure tourism agencies offering activities such as river rafting, bungee jumping, paragliding, ziplining, trekking and camping.
+
+The purpose is to help agencies manage customer inquiries from Instagram, WhatsApp, Facebook and website forms in one centralized dashboard.
+
+The AI agent handles customer communication, collects booking information, recommends suitable activities, checks configured availability and manages the booking process until confirmation.
+
+Payment collection is NOT part of this application. Payment is handled manually by agency staff or the owner.
+
+## Design Requirements
+- Premium SaaS dashboard design.
+- Clean, modern and minimal interface.
+- White/light background with dark navy text.
+- Blue and violet accent colors.
+- Rounded cards and subtle shadows.
+- Professional typography.
+- Responsive for desktop, tablet and mobile.
+- Left sidebar navigation.
+- Use Lucide icons.
+- Make the interface look like a real commercial software product, not a college project.
+
+## Screen 1: Dashboard
+Display:
+- Total inquiries.
+- New inquiries.
+- Pending bookings.
+- Confirmed bookings.
+- Conversion rate.
+- Inquiry sources breakdown.
+- Recent customer inquiries.
+- Recent booking activity.
+- Weekly inquiry analytics.
+
+## Screen 2: Unified Inbox
+Create a customer messaging interface.
+
+Left panel:
+- Customer conversation list.
+- Search conversations.
+- Filters for Instagram, WhatsApp and Facebook.
+- Unread message indicators.
+
+Middle panel:
+- Customer conversation history.
+- Message input.
+- AI-generated responses.
+- Customer inquiry status.
+
+Right panel:
+- Customer profile.
+- Selected adventure activity.
+- Destination.
+- Preferred date.
+- Number of participants.
+- Budget.
+- Booking status.
+
+Add an AI/Human toggle so staff can take over conversations.
+
+## Screen 3: Lead Management
+Create a table containing:
+- Customer name.
+- Contact information.
+- Inquiry source.
+- Adventure activity.
+- Destination.
+- Preferred date.
+- Number of participants.
+- Budget.
+- Lead status.
+
+Statuses: New, Interested, Follow-up Required, Booking Pending, Confirmed, Cancelled.
+
+## Screen 4: Booking Management
+Create a booking management interface.
+
+Display:
+- Booking ID.
+- Customer name.
+- Activity.
+- Date and time.
+- Number of participants.
+- Total booking price.
+- Availability status.
+- Confirmation status.
+
+Allow staff to create, edit, confirm and cancel bookings.
+
+Do not allow bookings beyond configured activity capacity.
+
+## Screen 5: AI Agent Configuration
+Allow agency staff to configure:
+- Agency name.
+- Adventure activities.
+- Activity descriptions.
+- Prices.
+- Available dates and time slots.
+- Maximum participant capacity.
+- Frequently asked questions.
+- AI communication tone.
+- Human handoff settings.
+
+## Functional Requirements
+- Navigation between all screens must work.
+- Use realistic sample customer data.
+- Search and filters must work.
+- Dashboard statistics must be calculated from the sample data.
+- Booking status must update when staff changes it.
+- New inquiries should appear in the inbox.
+- Include a realistic customer conversation simulator.
+- AI responses should be clearly identified.
+- Include a human takeover option.
+- Show confirmation notifications when bookings are updated.
+
+Use local persistent storage or a connected database where appropriate. Do not create fake integrations with Instagram, WhatsApp or Facebook. Clearly distinguish simulated messages from real connected channels.
+
+The final result should be a working, interactive agency management dashboard suitable for demonstrating an MVP at a startup hackathon.
+
+Improve the dashboard with realistic adventure tourism business analytics. Add inquiry source charts, booking conversion rate, recent customer activity, pending follow-ups and booking statistics. Ensure all numbers are calculated from the available sample data.
+
+Make booking management functional. Allow staff to edit booking details, update statuses, check configured activity capacity and confirm or cancel bookings. Prevent overbooking. Show a success notification after each update. Do not implement payment collection.
+Review the entire application and improve its visual consistency. Fix spacing, typography, responsive layouts, table designs, navigation and empty states. Make it look like a polished commercial SaaS product that could be presented to an actual adventure tourism agency owner.
+
