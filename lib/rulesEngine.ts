@@ -109,6 +109,7 @@ export interface CustomerMemoryEntry {
   lastActivityId?: ActivityId;
   lastSlot?: string;
   partySize?: number;
+  ownerRequestCount?: number;
   currentGroupSize?: number;
   activeBookingId?: string;
   lockedSafetyFacts?: LockedSafetyFacts;
@@ -167,6 +168,8 @@ export interface HandoffRequest {
   customerMessage: string;
   status: "waiting" | "replied" | "unavailable";
   ownerReply?: string;
+  replies?: string[];
+  closed?: boolean;
   createdAt: string;
   expiresAt: number;
   resolvedAt?: string;
@@ -287,6 +290,7 @@ export interface ExtractedIntent {
 export interface AgentDecision {
   outcome:
     | "booked"
+    | "held"
     | "guide_held"
     | "updated"
     | "safety_refused"
@@ -958,7 +962,7 @@ export function recordConversationTurn(
   const mem = getOrCreateCustomerMemory(rawPhone, "Guest", "WhatsApp", Date.now(), operatorId);
   mem.conversationHistory.push({
     role,
-    text,
+    text: text.replace(/\n\[Review first\]$/, ""),
     timestamp: formatTimeNow(),
   });
   if (mem.conversationHistory.length > 12) {
@@ -1272,6 +1276,11 @@ export function handBackToAI(
       message: `No active conversation state for ${customerId}.`,
     };
   }
+  for (const h of store.handoffRequests.filter(h => h.customerId === customerId && !h.closed)) {
+    if (h.status === "waiting") markHandoffUnavailable(h.id, operatorId);
+    h.closed = true;
+  }
+  mem.ownerRequestCount = 0;
   mem.mode = "ai";
   mem.updatedAt = formatTimeNow();
   return {
@@ -1568,6 +1577,9 @@ export function post_guard(
   ]);
   if (decision.totalAmount) allowed.add(decision.totalAmount);
 
+  if (["OWNER_REQUEST", "LIVE_OWNER_HANDOFF", "BOOKING_REVIEW", "GROUP_DETAILS", "CUSTOMER_HOLD"].includes(decision.ruleFired)) {
+    return { safeReply: decision.reason, strippedUnauthorizedPrice: false };
+  }
   const mentionedPrices = extractPrices(reply);
   const unauthorized = mentionedPrices.filter((p) => !allowed.has(p));
 
@@ -2466,7 +2478,18 @@ export function processAgentDecision(
   const now = Date.now();
   releaseExpiredHolds(now, operatorId);
 
-  const { phone, name, rawMessage, channel = "WhatsApp" } = context;
+  const { phone, name, channel = "WhatsApp" } = context;
+  const review = context.rawMessage.endsWith("\n[Review first]");
+  const rawMessage = context.rawMessage.replace(/\n\[Review first\]$/, "");
+  const youngest = rawMessage.match(/youngest(?: person's)?(?: age)?(?: is)?[: ]+([0-9]{1,3})/i);
+  const range = rawMessage.match(/(\d+(?:\.\d+)?)\s*(?:kg\s*)?(?:–|-|to)\s*(\d+(?:\.\d+)?)\s*kg/i);
+  // Parse the card's explicit values independently of the language model.
+  const hold = rawMessage.match(/^Confirm 15-minute hold: (rafting|bungee|combo|court_hourly) at (\d\d:\d\d) for (\d+) people\. /);
+  if (hold) extracted = { ...extracted, intent: "book", activity: hold[1], slot: hold[2],
+    groupSize: Number(hold[3]), age: Number(rawMessage.match(/(?:youngest age|age): (\d+)/i)?.[1] ?? NaN),
+    weight: range ? Number(range[1]) : Number(rawMessage.match(/weight: ([\d.]+) kg/i)?.[1]) || null };
+  if (youngest) extracted = { ...extracted, age: Number(youngest[1]) };
+
   const mem = getOrCreateCustomerMemory(phone, name, channel, now, operatorId);
 
   // 0. pre_guard: Human Takeover Lock + Prompt Injection + VALUES_LOCKED + Competitor + Medical/Discount
@@ -2726,6 +2749,11 @@ export function processAgentDecision(
     : undefined;
 
   // 1. Deterministic Safety & Critical Check (sets mode="human" on escalation)
+  const limits = resolvedActivityId ? op.activities[resolvedActivityId] : undefined;
+  if (range) {
+    const min = Number(range[1]), max = Number(range[2]);
+    extracted = { ...extracted, weight: limits?.maxWeight !== undefined && max > limits.maxWeight ? max : min };
+  }
   const safety = checkSafetyAndCritical(
     rawMessage,
     resolvedActivityId ?? extracted.activity,
@@ -2867,7 +2895,16 @@ export function processAgentDecision(
     );
 
   if (wantsHuman) {
-    const expiresAt = now + 20_000;
+    mem.ownerRequestCount = (mem.ownerRequestCount ?? 0) + 1;
+    if (mem.ownerRequestCount < 3) {
+      return { outcome: "needs_details", allowed: true, mode: "ai", operatorId,
+        customerId: mem.customerId, preferredLanguage: mem.preferredLanguage,
+        ruleFired: "OWNER_REQUEST", discountIntent: false, isZeroHumorCase: false,
+        reason: "I can sort most things out in seconds—what’s the issue or question?",
+        criticalAlertTriggered: false, matchedKeywords: [] };
+    }
+    mem.ownerRequestCount = 0;
+    const expiresAt = now + 30_000;
     const handoff: HandoffRequest = {
       id: nextId("HO", operatorId),
       customerId: mem.customerId,
@@ -2892,7 +2929,7 @@ export function processAgentDecision(
       ruleFired: "LIVE_OWNER_HANDOFF",
       discountIntent: false,
       isZeroHumorCase: false,
-      reason: "Connecting you to the owner/operator (20-second live window).",
+      reason: "Connecting you to the owner now...",
       criticalAlertTriggered: false,
       matchedKeywords: [],
       handoffId: handoff.id,
@@ -2916,6 +2953,26 @@ export function processAgentDecision(
       mem.lastSlot ??
       targetAct.slots[0];
     const targetGroupSize = parsedParty ?? existingBooking?.groupSize ?? 1;
+
+    const groupMissing = targetGroupSize > 1 && (!youngest || !range || Number(range[1]) <= 0 || Number(range[2]) < Number(range[1]));
+    const missingIdentity = hold && (!Number.isInteger(extracted.age) || extracted.age! < 0 ||
+      (targetAct.minWeight !== undefined && !(extracted.weight! > 0)));
+    if (review || groupMissing || missingIdentity) {
+      return { outcome: "needs_details", allowed: false, mode: mem.mode, operatorId, customerId: mem.customerId,
+        preferredLanguage: mem.preferredLanguage, ruleFired: groupMissing ? "GROUP_DETAILS" : "BOOKING_REVIEW",
+        activityId: resolvedActivityId ?? undefined, slot: normalizeSlot(extracted.slot) ?? undefined,
+        groupSize: parsedParty ?? undefined, reason: groupMissing
+          ? `For your group of ${targetGroupSize}, what’s the youngest person’s age and the lightest and heaviest weight?`
+          : "Review your details to lock a 15-minute hold.", discountIntent: false,
+        isZeroHumorCase: false, criticalAlertTriggered: false, matchedKeywords: [] };
+    }
+    if (hold) {
+      const result = hold_slot(phone, name, targetAct.id, targetSlot, targetGroupSize, channel, now, operatorId);
+      return { outcome: result.ok ? "held" : "slot_full", allowed: result.ok, mode: mem.mode, operatorId,
+        preferredLanguage: mem.preferredLanguage, customerId: mem.customerId, ruleFired: "CUSTOMER_HOLD",
+        reason: result.reason, softHold: result.softHold, holdId: result.hold?.id, suggestedSlot: result.suggestedSlot,
+        discountIntent: false, isZeroHumorCase: false, criticalAlertTriggered: false, matchedKeywords: [] };
+    }
 
     if (targetAct.id === "rafting" && /\bguide lock\b/i.test(rawMessage)) {
       const hold = hold_slot(
@@ -3166,12 +3223,19 @@ export function respondToHandoff(
   if (!handoff) {
     return { ok: false, message: "Handoff request not found." };
   }
+  if (handoff.status === "waiting" && Date.now() >= handoff.expiresAt) {
+    markHandoffUnavailable(handoffId, operatorId);
+  }
+  if (handoff.closed || handoff.status === "unavailable" || store.customerMemory[handoff.customerId]?.mode !== "human") {
+    return { ok: false, message: "This live request has ended." };
+  }
   const cleanReply = replyText.trim();
   if (!cleanReply) {
     return { ok: false, message: "Reply cannot be empty." };
   }
 
   handoff.status = "replied";
+  (handoff.replies ??= []).push(cleanReply);
   handoff.ownerReply = cleanReply;
   handoff.resolvedAt = formatTimeNow();
 
@@ -3344,6 +3408,9 @@ export function getState(
   const store = getStore(id);
   const op = OPERATORS[id];
   releaseExpiredHolds(now, id);
+  for (const h of store.handoffRequests) {
+    if (h.status === "waiting" && h.expiresAt <= now) markHandoffUnavailable(h.id, id);
+  }
   detectGhostedLeads(now, id);
 
   for (const slotState of store.slots) {
