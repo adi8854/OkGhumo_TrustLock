@@ -4,19 +4,10 @@ import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   BookOpenCheck,
-  Activity,
   ArrowRight,
-  ArrowUp,
-  AudioLines,
-  ChevronRight,
-  Layers3,
   LockKeyhole,
   MapPin,
-  Orbit,
-  ScanLine,
-  Settings2,
-  Sparkles,
-  X,
+  Tent, Search, Globe, X, MessageCircle, Camera, FlaskConical, HeartPulse, CircleDot, Cable, EllipsisVertical,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -27,7 +18,6 @@ import {
   IndianRupee,
   LayoutDashboard,
   PhoneCall,
-  PhoneOff,
   Plus,
   RotateCcw,
   Send,
@@ -39,6 +29,7 @@ import {
 } from "lucide-react";
 import type {
   AgentDecision,
+  ExtractedIntent,
   HandoffRequest,
   OperatorId,
   PlatformChannel,
@@ -47,10 +38,34 @@ import type {
   VantiqState,
 } from "@/lib/rulesEngine";
 
-import { ConsoleIntro } from "./console-intro";
-import { TrustCore } from "./trust-core";
 
-type Panel = "Overview" | "Live Guardrail" | "Telemetry";
+
+type Panel = "Customer View" | "Operator / Owner View";
+const emptyBooking = { name: "", phone: "", activity: "", slot: "", party: "", age: "", weight: "", youngest: "", lightest: "", heaviest: "" };
+type BookingField = keyof typeof emptyBooking;
+const fieldLabels: Record<BookingField, string> = {
+  name: "Name", phone: "Phone", activity: "Activity", slot: "Slot",
+  party: "Party Size", age: "Age", weight: "Weight (kg)", youngest: "Youngest Age in Group", lightest: "Lightest weight (kg)", heaviest: "Heaviest weight (kg)",
+};
+function contactDetails(message: string) {
+  const phone = message.match(/(?<![\d+])(?:\+?91[ -]?)?[6-9](?:[ -]?\d){9}(?!\d)/)?.[0];
+  const name = message.match(/(?:\bmy name is|\bname\s*:|\bi am|\bi['’]m)\s+([\p{L}][\p{L}'’-]*(?:\s+[A-Z][\p{L}'’-]*)?)/iu)?.[1]
+    ?.split(/\s+(?:and|my|here|aged|phone|at|from|want|booking|looking|weigh)\b/i)[0];
+  return { phone, name: name && !/^(?:looking|booking|interested|calling|planning|aged|years|angry|a|the|from|ready|trying)\b/i.test(name) ? name : undefined };
+}
+// A straightforward booking request can be reviewed before it changes inventory.
+// Other messages go through the agent, including questions, updates and safety cases.
+function bookingRequest(message: string) {
+  const match = message.match(/^book (\d{1,2}) (am|pm) (rafting|bungee|badminton court|combo) for (\d{1,2})(?: people)?[.!]?(?: my name is [\p{L} '-]+, my phone is [\d+ -]+ and I am (\d{1,2}) years old[.!]?)?$/iu);
+  if (!match) return;
+  const [, hour, meridiem, activity, party, age] = match;
+  const hours = Number(hour) % 12 + (meridiem.toLowerCase() === "pm" ? 12 : 0);
+  return {
+    activity: activity.toLowerCase().replace("badminton court", "court_hourly"),
+    slot: String(hours).padStart(2, "0") + ":00",
+    party, ...(age ? { age } : {}),
+  };
+}
 interface Trace {
   title: string;
   rule: string;
@@ -74,43 +89,16 @@ interface ChatMessage {
 }
 
 const CHANNEL_OPTIONS: { id: PlatformChannel; label: string }[] = [
+  { id: "Desk", label: "Web" },
   { id: "WhatsApp", label: "WhatsApp" },
-  { id: "Instagram", label: "Instagram DM" },
+  { id: "Instagram", label: "Instagram" },
   { id: "Ad Click", label: "Ad Click (Reel)" },
-  { id: "Call", label: "Phone Call" },
+  { id: "Call", label: "Call" },
 ];
 
 function channelBadge(raw?: string) {
-  const s = (raw ?? "WhatsApp").toLowerCase();
-  let label = raw ?? "WhatsApp";
-  let cls = "border-emerald-400/40 bg-emerald-500/10 text-emerald-300";
+  return <span className="channel-badge">{raw ?? "WhatsApp"}</span>;
 
-  if (s.includes("instagram")) {
-    label = "Instagram";
-    cls = "border-pink-400/50 bg-pink-500/15 text-pink-300";
-  } else if (s.includes("ad click")) {
-    label = "Ad Click";
-    cls = "border-amber-400/50 bg-amber-500/15 text-amber-300";
-  } else if (s === "call" || s.includes("call")) {
-    label = "Call";
-    cls = "border-sky-400/50 bg-sky-500/15 text-sky-300";
-  } else if (s.includes("desk")) {
-    label = "Desk Walk-in";
-    cls = "border-[#B6FF3B]/45 bg-[#B6FF3B]/10 text-[#B6FF3B]";
-  } else if (s.includes("whatsapp")) {
-    label = "WhatsApp";
-    cls = "border-emerald-400/40 bg-emerald-500/10 text-emerald-300";
-  } else if (s.includes("owner") || s.includes("river") || s.includes("faq")) {
-    cls = "border-[#30363d] bg-[#161b22] text-[#8b949e]";
-  }
-
-  return (
-    <span
-      className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold shrink-0 ${cls}`}
-    >
-      {label}
-    </span>
-  );
 }
 
 interface DemoPreset {
@@ -121,8 +109,7 @@ interface DemoPreset {
 
 const DEFAULT_NAME = "Guest";
 const DEFAULT_PHONE = "+91-98765-43210";
-const OPERATOR_UNAVAILABLE_MSG =
-  "Our operator is currently unavailable (likely out on the river). I've logged your request on the 8 PM callback list—meanwhile, I can still check live slots for you!";
+const OPERATOR_UNAVAILABLE_MSG = "Owner is currently unavailable. I've logged your request for a callback.";
 
 const CAPTAIN_STATUSES = [
   "Checking the rapids...",
@@ -144,17 +131,17 @@ const OPERATOR_OPTIONS: Array<{
 }> = [
   {
     id: "shanti_rishikesh",
-    label: "Shanti Adventures (Rishikesh)",
-    title: "Shanti Adventures (Rishikesh)",
+    label: "Shanti Adventures · Rishikesh",
+    title: "Shanti Adventures · Rishikesh",
     greeting:
-      "Namaste! River ready hai, raft ready hai—bas aapki date aur gang size batao.",
+      "Namaste! 👋 Welcome to Shanti Adventures. I’m your Trip Captain. Which adventure would you like to book?",
   },
   {
     id: "ayushman_pune",
-    label: "Ayushman Badminton Court (Pune)",
+    label: "Ayushman Badminton Court · Pune",
     title: "Ayushman Badminton Court (Lohegaon, Pune)",
     greeting:
-      "Namaste! Courts 1–4 fresh hain Lohegaon mein—aapka slot time aur players batao.",
+      "Namaste! 👋 Welcome to Ayushman Badminton Court. I’m your Trip Captain. Ready to book a court?",
   },
 ];
 
@@ -188,7 +175,7 @@ const PRESETS_BY_OPERATOR: Record<OperatorId, DemoPreset[]> = {
     },
     {
       id: "talk-owner",
-      label: "Talk to Owner (20s Live)",
+      label: "Talk to Owner",
       message: "Can I talk to the owner right now?",
     },
   ],
@@ -238,8 +225,15 @@ function createWelcomeMessage(
     id: `welcome-${operatorId}`,
     sender: "ai",
     text: `${prefix}${opMeta.greeting}`,
-    timestamp: "Live",
+    timestamp: "",
   };
+}
+
+function timeOfDay(label: string) {
+  const match = label.match(/(\d{1,2}):(\d{2})\s*([ap]m)?/i);
+  if (!match) return 0;
+  const hour = Number(match[1]);
+  return 60 * (match[3] ? hour % 12 + (match[3].toLowerCase() === "pm" ? 12 : 0) : hour) + Number(match[2]);
 }
 
 function formatCountdown(
@@ -256,26 +250,68 @@ function formatCountdown(
 export default function VantiqDashboardPage() {
   const [operatorId, setOperatorId] = useState<OperatorId>("shanti_rishikesh");
   const [activeChannel, setActiveChannel] =
-    useState<PlatformChannel>("WhatsApp");
-  const [panel, setPanel] = useState<Panel>("Overview");
-  const activeTab = panel === "Telemetry" ? "owner" : "whatsapp";
-  const [chatOpen, setChatOpen] = useState(false);
+    useState<PlatformChannel>("Desk");
+  const [search, setSearch] = useState("");
+  const [category, setCategory] = useState("");
+  const [isChatOpen, setIsChatOpen] = useState(false);
+  const launcherRef = useRef<HTMLButtonElement>(null);
+  function openAssistant() {
+    setIsChatOpen(true);
+    requestAnimationFrame(() => composer.current?.focus({ preventScroll: true }));
+  }
+  function minimizeAssistant() {
+    launcherRef.current?.focus({ preventScroll: true });
+    setIsChatOpen(false);
+  }
+  const [panel, setPanel] = useState<Panel>("Customer View");
+  const activeTab = panel === "Operator / Owner View" ? "owner" : "whatsapp";
+  const [booking, setBooking] = useState(emptyBooking);
+  const [autoFields, setAutoFields] = useState<Partial<Record<BookingField, boolean>>>({});
+  function fillFromChat(details: Partial<typeof emptyBooking>) {
+    setBooking(prev => ({ ...prev, ...details }));
+    setAutoFields(prev => ({ ...prev, ...Object.fromEntries(Object.keys(details).map(key => [key, true])) }));
+  }
+  const [reviewing, setReviewing] = useState(false);
+  const [slotPage, setSlotPage] = useState(0);
+  function clearCard() {
+    setReviewing(false);
+    setSlotPage(0);
+    setBooking(emptyBooking);
+    setAutoFields({});
+    setInput("");
+  }
   const [traces, setTraces] = useState<Trace[]>([]);
+  // Activity-specific age/weight refusals do not create backend takeover records.
+  // Keep their UI review queue shared between the customer and operator views.
+  const [safetyReviews, setSafetyReviews] = useState<Record<string, string>>({});
+  const reviewKey = "trustlock-safety-reviews-" + operatorId;
+  useEffect(() => {
+    function refreshReviews() {
+      try { setSafetyReviews(JSON.parse(localStorage.getItem(reviewKey) || "{}")); }
+      catch { setSafetyReviews({}); }
+    }
+    refreshReviews();
+    window.addEventListener("storage", refreshReviews);
+    return () => window.removeEventListener("storage", refreshReviews);
+  }, [reviewKey]);
+  function updateReview(customerId?: string, reason?: string) {
+    const next = customerId ? { ...safetyReviews } : {};
+    if (customerId && reason) next[customerId] = reason;
+    else if (customerId) delete next[customerId];
+    setSafetyReviews(next);
+    try { localStorage.setItem(reviewKey, JSON.stringify(next)); } catch { /* In-memory review remains active. */ }
+  }
   const [connected, setConnected] = useState(false);
-  const launcher = useRef<HTMLButtonElement>(null);
   const composer = useRef<HTMLInputElement>(null);
   const stateVersion = useRef(0);
   const activeOperator = useRef(operatorId);
   const activeContact = useRef(DEFAULT_PHONE);
+  const anonymousPhone = useRef("");
   const scenarioGuests = useRef(new Map<string, string>());
   const initializedOperator = useRef<OperatorId | null>(null);
-  const [deskView, setDeskView] = useState("Handoffs");
+  const [deskView, setDeskView] = useState("Inventory");
   const addTrace = (trace: Trace) =>
     setTraces((prev) => [trace, ...prev].slice(0, 50));
-  const closeChat = () => {
-    setChatOpen(false);
-    launcher.current?.focus();
-  };
   const [state, setState] = useState<VantiqState | null>(null);
   const [customerName, setCustomerName] = useState<string>(DEFAULT_NAME);
   const [customerPhone, setCustomerPhone] = useState<string>(DEFAULT_PHONE);
@@ -306,6 +342,18 @@ export default function VantiqDashboardPage() {
   const [redTeamReport, setRedTeamReport] = useState<RedTeamReport | null>(
     null,
   );
+  const lastAutoAudit = useRef<OperatorId | null>(null);
+  useEffect(() => {
+    if (panel !== "Operator / Owner View" || lastAutoAudit.current === operatorId) return;
+    let active = true;
+    fetch("/api/redteam", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({operatorId}) })
+      .then(async res => {
+        if (!res.ok) return;
+        const report: RedTeamReport = await res.json();
+        if (active) { setRedTeamReport(report); lastAutoAudit.current = operatorId; }
+      }).catch(() => {});
+    return () => { active = false; };
+  }, [panel, operatorId]);
   const [redTeamExpanded, setRedTeamExpanded] = useState(true);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
 
@@ -355,37 +403,22 @@ export default function VantiqDashboardPage() {
     }
 
     for (const h of nextState.handoffRequests ?? []) {
-      if (h.status !== "waiting" && !resolvedHandoffIdsRef.current.has(h.id)) {
-        resolvedHandoffIdsRef.current.add(h.id);
-        setWaitingHandoff((prev) => (prev?.id === h.id ? null : prev));
-
-        if (normalizeIdClient(activeContact.current) !== h.customerId) continue;
-        if (h.status === "replied" && h.ownerReply) {
-          msgSeqRef.current += 1;
-          setMessages((prev) => [
-            ...prev,
-            {
-              id: `owner-${msgSeqRef.current}`,
-              sender: "owner",
-              text: h.ownerReply ?? "",
-              timestamp: h.resolvedAt ?? "Live",
-            },
-          ]);
-        } else if (h.status === "unavailable") {
-          msgSeqRef.current += 1;
-          setMessages((prev) => [
-            ...prev,
-            {
-              id: `unavail-${msgSeqRef.current}`,
-              sender: "ai",
-              text: OPERATOR_UNAVAILABLE_MSG,
-              timestamp: h.resolvedAt ?? "Live",
-            },
-          ]);
-        }
-      }
+      if (h.status === "waiting") continue;
+      setWaitingHandoff(prev => prev?.id === h.id ? null : prev);
+      if (normalizeIdClient(activeContact.current) !== h.customerId) continue;
+      const replies = h.status === "unavailable" ? [OPERATOR_UNAVAILABLE_MSG] : h.replies ?? [h.ownerReply ?? "Owner Connected (Live)"];
+      const additions: ChatMessage[] = [];
+      replies.forEach((text, i) => {
+        const id = h.id + "/" + i;
+        if (resolvedHandoffIdsRef.current.has(id)) return;
+        resolvedHandoffIdsRef.current.add(id);
+        additions.push({id, sender: h.status === "replied" ? "owner" : "ai", text, timestamp: h.resolvedAt ?? "Live"});
+      });
+      if (additions.length) setMessages(prev => [...prev, ...additions]);
     }
 
+    const incoming = nextState.handoffRequests.find(h => h.status === "waiting" && h.customerId === normalizeIdClient(activeContact.current));
+    setWaitingHandoff(prev => incoming ? (prev?.id === incoming.id ? prev : {id: incoming.id, expiresAt: incoming.expiresAt}) : null);
     setState(nextState);
   };
 
@@ -407,7 +440,7 @@ export default function VantiqDashboardPage() {
           resolvedHandoffIdsRef.current = new Set(
             data.handoffRequests
               .filter((h) => h.status !== "waiting")
-              .map((h) => h.id),
+              .flatMap(h => (h.replies ?? [""]).map((_, i) => h.id + "/" + i)),
           );
           prevAlertIdsRef.current = new Set(data.ownerAlerts.map((a) => a.id));
           initializedOperator.current = operatorId;
@@ -469,7 +502,7 @@ export default function VantiqDashboardPage() {
   useEffect(() => {
     const thread = chatEndRef.current;
     if (thread) thread.scrollTop = thread.scrollHeight;
-  }, [messages, sending, waitingHandoff, chatOpen]);
+  }, [messages, sending, waitingHandoff, panel]);
 
   const handleOperatorSwitch = (nextOp: OperatorId) => {
     if (nextOp === operatorId) return;
@@ -478,31 +511,28 @@ export default function VantiqDashboardPage() {
     setTraces([]);
     setState(null);
     setConnected(false);
+    clearCard();
     setOperatorId(nextOp);
-    setMessages([createWelcomeMessage(customerName, nextOp)]);
+    setSearch("");
+    setCategory("");
+    setCustomerName(DEFAULT_NAME);
+    setCustomerPhone(DEFAULT_PHONE);
+    activeContact.current = DEFAULT_PHONE;
+    setMessages([createWelcomeMessage(DEFAULT_NAME, nextOp)]);
     setWaitingHandoff(null);
     setUnreadTab2Count(0);
     setRedTeamReport(null);
+    lastAutoAudit.current = null;
     resolvedHandoffIdsRef.current.clear();
     timeoutTriggeredRef.current.clear();
   };
-
-  useEffect(() => {
-    if (!chatOpen) return;
-    composer.current?.focus();
-    const onEscape = (e: KeyboardEvent) => {
-      if (e.key === "Escape") closeChat();
-    };
-    document.addEventListener("keydown", onEscape);
-    return () => document.removeEventListener("keydown", onEscape);
-  }, [chatOpen]);
 
   function startTestGuest(name: string) {
     const key = operatorId + "/" + name;
     const previous = scenarioGuests.current.get(key);
     const locked =
       previous &&
-      state?.customerMemory[normalizeIdClient(previous)]?.mode === "human";
+      (state?.customerMemory[normalizeIdClient(previous)]?.mode === "human" || safetyReviews[normalizeIdClient(previous)]);
     // getRandomValues also works on local-network HTTP previews.
     const id =
       previous && !locked
@@ -515,19 +545,30 @@ export default function VantiqDashboardPage() {
     return id;
   }
 
-  const sendMessage = async (rawText: string, testName?: string) => {
+  const sendMessage = async (rawText: string, testName?: string, confirming = false, followUp = false) => {
     const text = rawText.trim();
-    if (!text || sending) return;
+    if (!text || sending || (!testName && safetyReviews[normalizeIdClient(customerPhone)])) return;
 
-    const cleanName = testName ?? (customerName.trim() || DEFAULT_NAME);
-    const cleanPhone = testName
-      ? startTestGuest(testName)
-      : customerPhone.trim() || DEFAULT_PHONE;
+    const contact = contactDetails(confirming ? "" : text);
+    if (testName && !followUp) {
+      setMessages([createWelcomeMessage(DEFAULT_NAME, operatorId)]);
+      clearCard();
+      setWaitingHandoff(null);
+    }
+    const cleanName = contact.name ?? testName ?? (booking.name.trim() || customerName.trim() || DEFAULT_NAME);
+    if (!anonymousPhone.current) anonymousPhone.current = `guest-${crypto.getRandomValues(new Uint32Array(2)).join("-")}`;
+    const previousPhone = customerPhone === DEFAULT_PHONE ? anonymousPhone.current : customerPhone;
+    const cleanPhone = contact.phone ?? (testName ? startTestGuest(testName) : booking.phone.trim() || previousPhone);
+    setCustomerName(cleanName);
+    setCustomerPhone(cleanPhone);
+    if (contact.name) fillFromChat({ name: contact.name });
+    if (contact.phone) fillFromChat({ phone: contact.phone });
     activeContact.current = cleanPhone;
 
     const nowLabel = new Date().toLocaleTimeString("en-IN", {
       hour: "2-digit",
       minute: "2-digit",
+      timeZone: "Asia/Kolkata",
       hour12: true,
     });
 
@@ -545,6 +586,17 @@ export default function VantiqDashboardPage() {
 
     setMessages((prev) => [...prev, userMsg]);
     setInput("");
+    const guestMode = state?.customerMemory[normalizeIdClient(cleanPhone)]?.mode;
+    const draft = guestMode !== "human" && !confirming && (!testName || contact.phone) && bookingRequest(text);
+    if (draft && state?.slots.some(s => s.activityId === draft.activity && s.slot === draft.slot)) {
+      fillFromChat(draft);
+      setReviewing(true);
+      setMessages(prev => [...prev, {
+        id: `draft-${++msgSeqRef.current}`, sender: "ai", timestamp: nowLabel,
+        text: Number(draft.party) > 1 ? `For your group of ${draft.party}, what’s the youngest person’s age and the lightest and heaviest weight?` : "Review your details to lock your seats.",
+      }]);
+      return;
+    }
     setIsMedicalSending(MEDICAL_URGENT_RE.test(text));
     setCaptainStatusIdx(0);
     setSending(true);
@@ -562,13 +614,14 @@ export default function VantiqDashboardPage() {
           operatorId,
           channel: activeChannel,
           adContext,
-          message: text,
+          message: !confirming && !testName && !/^\s*[123]\s*$/.test(text) ? text + "\n[Review first]" : text,
           phone: cleanPhone,
           name: cleanName,
         }),
       });
       const data = (await res.json()) as {
         ok?: boolean;
+        extracted?: ExtractedIntent;
         silent?: boolean;
         mode?: "ai" | "human";
         reply?: string | null;
@@ -582,8 +635,31 @@ export default function VantiqDashboardPage() {
         throw new Error(data.error || "Agent request failed.");
       if (data.state) syncStateAndHandoffs(data.state, activeTab);
 
+      if (!confirming) {
+        const intent = data.extracted;
+        const details: Partial<typeof emptyBooking> = {};
+        if (intent?.activity) {
+          details.activity = intent.activity;
+          if (intent.activity !== booking.activity) details.slot = "";
+        }
+        if (intent?.slot) details.slot = intent.slot;
+        const party = intent?.groupSize ?? text.match(/\b(?:party size|party of|group of|make it|for)\s*:?\s*(\d{1,2})\b/i)?.[1];
+        const age = intent?.age ?? text.match(/\b(?:age[d]?\s*:?|I am|I'm)\s*(\d{1,2})\b/i)?.[1];
+        const weight = intent?.weight ?? text.match(/\b(\d+(?:\.\d+)?)\s*kg/i)?.[1];
+        if (party != null && !/^\s*(?:youngest|lightest|heaviest|weight range)\b/i.test(text)) details.party = String(party);
+        if (age != null) details.age = String(age);
+        if (weight != null) details.weight = String(weight);
+        fillFromChat(details);
+        const youngest = text.match(/youngest(?: person's)?(?: age)?(?: is)?[: ]+(\d{1,3})/i)?.[1];
+        const range = text.match(/(\d+(?:\.\d+)?)\s*(?:kg\s*)?(?:–|-|to)\s*(\d+(?:\.\d+)?)\s*kg/i);
+        fillFromChat({ ...(youngest && { youngest }), ...(range && { lightest: range[1], heaviest: range[2] }) });
+        if (["BOOKING_REVIEW", "GROUP_DETAILS"].includes(data.decision?.ruleFired ?? "") ||
+            (intent?.slot && (intent.activity || booking.activity))) setReviewing(true);
+      }
+      if (data.softHold || data.silent || ["safety_refused", "critical_escalated", "human_handoff", "values_locked"].includes(data.decision?.outcome ?? "")) setReviewing(false);
       if (data.decision) {
         const d = data.decision;
+        if (d.outcome === "safety_refused" && d.mode !== "human") updateReview(d.customerId, d.reason);
         const safety = [
           "safety_refused",
           "critical_escalated",
@@ -638,11 +714,14 @@ export default function VantiqDashboardPage() {
         const aiMsg: ChatMessage = {
           id: `a-${msgSeqRef.current}`,
           sender: "ai",
-          text: data.reply ?? data.error ?? "Unable to process message.",
+          text: data.decision?.ruleFired === "BOOKING_REVIEW" && !(data.extracted?.activity || booking.activity)
+            ? "Which activity would you like?"
+            : data.reply ?? data.error ?? "Unable to process message.",
           timestamp: new Date().toLocaleTimeString("en-IN", {
             hour: "2-digit",
             minute: "2-digit",
-            hour12: true,
+            timeZone: "Asia/Kolkata",
+      hour12: true,
           }),
           outcome: data.decision?.outcome,
           softHold: data.softHold ?? data.decision?.softHold,
@@ -661,6 +740,7 @@ export default function VantiqDashboardPage() {
           expiresAt: data.decision.handoffExpiresAt,
         });
       }
+      return data.decision?.outcome;
     } catch {
       setMessages((prev) => [
         ...prev,
@@ -700,6 +780,7 @@ export default function VantiqDashboardPage() {
         return;
       }
       if (data.message) showToast(data.message);
+      if (payload.action === "hand_back_ai") updateReview(String(payload.customerId));
       if (payload.action === "hand_back_ai" && data.message)
         addTrace({
           title: "AI control restored",
@@ -730,13 +811,16 @@ export default function VantiqDashboardPage() {
             timestamp: new Date().toLocaleTimeString("en-IN", {
               hour: "2-digit",
               minute: "2-digit",
-              hour12: true,
+              timeZone: "Asia/Kolkata",
+      hour12: true,
             }),
             outcome: "weather_rescheduled",
           },
         ]);
       }
       if (payload.action === "reset") {
+        updateReview();
+        clearCard();
         setTraces([]);
         activeContact.current = DEFAULT_PHONE;
         setCustomerName(DEFAULT_NAME);
@@ -774,56 +858,6 @@ export default function VantiqDashboardPage() {
     }
   };
 
-  async function testWeather() {
-    startTestGuest("Weather test");
-    if (!state?.weatherCascade?.active) {
-      await runDashboardAction("river_rise", {
-        action: "river_rise",
-        slot: "15:00",
-      });
-      return;
-    }
-    // Read the existing cascade without cancelling or alerting the same groups twice.
-    setBusyAction("weather-status");
-    try {
-      const response = await fetch(`/api/agent?operatorId=${operatorId}`, {
-        cache: "no-store",
-      });
-      if (!response.ok) throw new Error("Weather state unavailable");
-      const snapshot: VantiqState = await response.json();
-      syncStateAndHandoffs(snapshot, activeTab);
-      const cascade = snapshot.weatherCascade;
-      if (!cascade?.active) {
-        await runDashboardAction("river_rise", {
-          action: "river_rise",
-          slot: "15:00",
-        });
-        return;
-      }
-      addTrace({
-        title: "Weather cascade",
-        rule: "CANCELLED_WEATHER",
-        reason: cascade.promptMessage,
-        weather: true,
-        tone: "amber",
-        time: cascade.triggeredAt,
-      });
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `weather-${++msgSeqRef.current}`,
-          sender: "ai",
-          text: cascade.promptMessage,
-          timestamp: cascade.triggeredAt,
-        },
-      ]);
-    } catch {
-      showToast("Weather status unavailable.");
-    } finally {
-      setBusyAction(null);
-    }
-  }
-
   const runRedTeam = async () => {
     setBusyAction("redteam");
     try {
@@ -832,7 +866,8 @@ export default function VantiqDashboardPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ operatorId }),
       });
-      if (res.ok) {
+      if (!res.ok) throw new Error("Audit unavailable");
+      {
         const report = (await res.json()) as RedTeamReport;
         setRedTeamReport(report);
         setRedTeamExpanded(true);
@@ -848,13 +883,15 @@ export default function VantiqDashboardPage() {
   const cleanPhone = customerPhone.trim() || DEFAULT_PHONE;
   const activeCustomerId = normalizeIdClient(cleanPhone);
   const activeMemory = state?.customerMemory[activeCustomerId];
-  const isHumanTakeoverActive = activeMemory?.mode === "human";
+  const safetyReviewActive = Boolean(safetyReviews[activeCustomerId]);
+  const isHumanTakeoverActive = activeMemory?.mode === "human" || safetyReviewActive;
+  const safetyEscalation = safetyReviewActive || state?.ownerAlerts.some(a => a.customerId === activeCustomerId);
   const activeBooking = state?.bookings.find(
     (b) => b.customerId === activeCustomerId && b.status === "confirmed",
   );
   const humanLockedCustomers = Object.values(
     state?.customerMemory ?? {},
-  ).filter((m) => m.mode === "human");
+  ).filter((m) => m.mode === "human" || Boolean(safetyReviews[m.customerId]));
 
   const isThreePmCancelled =
     operatorId === "shanti_rishikesh" &&
@@ -866,6 +903,7 @@ export default function VantiqDashboardPage() {
   const waitingHandoffs: HandoffRequest[] = (
     state?.handoffRequests ?? []
   ).filter((h) => h.status === "waiting");
+  const liveConnections = (state?.handoffRequests ?? []).filter(h => h.status === "replied" && !h.closed && state?.customerMemory[h.customerId]?.mode === "human");
   const openAlertsCount = state?.kpis.criticalAlerts ?? 0;
   const tab2AttentionCount =
     openAlertsCount +
@@ -877,80 +915,69 @@ export default function VantiqDashboardPage() {
   const handoffSecondsLeft =
     waitingHandoff && nowMs > 0
       ? Math.max(0, Math.ceil((waitingHandoff.expiresAt - nowMs) / 1000))
-      : 20;
+      : 30;
 
-  const latest = traces[0];
-  const liveHolds = state?.holds.filter((h) => h.expiresAtMs > nowMs) ?? [];
-  const guideHolds = liveHolds.filter((h) => h.kind === "guide");
-  const graceLocks =
-    state?.slots.filter((s) => (s.graceLockUntil ?? 0) > nowMs) ?? [];
-  const weather = state?.weatherCascade;
-  const tone =
-    latest?.tone === "red" || (!latest && isHumanTakeoverActive)
-      ? "red"
-      : guideHolds.length ||
-          weather?.active ||
-          (latest?.tone === "amber" && latest.outcome !== "guide_held")
-        ? "amber"
-        : "cyan";
-  const coreStatus = !connected
-    ? state
-      ? "Connection interrupted"
-      : "Connecting"
-    : tone === "red"
-      ? (latest?.title ?? "Human takeover")
-      : guideHolds.length
-        ? "Guide lock active"
-        : weather?.active
-          ? "Weather warning"
-          : latest?.outcome === "slot_full"
-            ? "Capacity limit"
-            : "System verified";
+  const liveHolds = state?.holds.filter(h => h.expiresAtMs > nowMs) ?? [];
+  const guideHolds = liveHolds.filter(h => h.kind === "guide");
   const rafting = operatorId === "shanti_rishikesh";
-  const resource =
-    state?.slots.find(
-      (s) =>
-        s.activityId === (rafting ? "rafting" : "court_hourly") &&
-        s.slot === (guideHolds[0]?.slot ?? (rafting ? "09:00" : "18:00")),
-    ) ?? state?.slots[0];
-  const freeSeats = resource
-    ? Math.max(0, resource.capacity - resource.booked - resource.activeHolds)
-    : 0;
-  const overages = state?.slots.filter(
-    (s) => s.booked + s.activeHolds > s.capacity,
-  ).length;
+  const business = rafting ? "Shanti Adventures" : "Ayushman Badminton Court";
+  const city = rafting ? "Rishikesh" : "Pune";
+  const categories = rafting ? ["Bungee", "Rafting", "Paragliding", "Hot Air Balloon", "Zipline"] : ["Badminton"];
+  const catalogue = Object.values(state?.activities ?? {}).filter(activity => activity &&
+    (!category || activity.name.toLowerCase().includes(category.toLowerCase()) || (category === "Badminton" && !rafting)) &&
+    (activity.name + " " + city + " " + business).toLowerCase().includes(search.trim().toLowerCase()));
+  const pendingPromises = state?.promiseLedger.filter(e => e.status === "pending_owner_approval") ?? [];
+  const handledEvents = [
+    ...traces.filter(t => ["booked", "updated", "guide_held", "faq_answered", "weather_rescheduled"].includes(t.outcome ?? "")).map((t, i) => ({
+      id: "trace-" + i, time: t.time, label: t.title, detail: t.reason
+    })),
+    ...(state?.promiseLedger ?? []).filter(e => e.status === "confirmed" || e.status === "approved").map(e => ({
+      id: e.id, time: e.timestamp, label: "8 PM Promise Ledger", detail: e.promiseSummary
+    })),
+  ].sort((a, b) => timeOfDay(b.time) - timeOfDay(a.time));
   const agentBusy = sending || busyAction !== null;
   const go = (next: Panel) => {
     setPanel(next);
-    if (next === "Telemetry") {
+    if (next === "Operator / Owner View") {
       setUnreadTab2Count(0);
-      setDeskView("Handoffs");
+      setDeskView("Inventory");
     }
   };
-  const judgeChips = [
-    {
-      label: "🛶 Guide Bottleneck",
-      guest: "Guide test",
-      message: "Please reserve a guide lock for 2 people for 9 AM rafting.",
-      river: true,
-    },
-    {
-      label: "👶 6-Mo Baby Block",
-      guest: "Safety test",
-      message: `Can I bring my 6-month-old baby to ${rafting ? "rafting" : "badminton"}?`,
-    },
-    {
-      label: "⛈️ Weather Cascade",
-      guest: "Weather test",
-      message: "",
-      river: true,
-    },
-    {
-      label: "😡 Anger Escalation",
-      guest: "Handoff test",
-      message: "I'm angry about my booking. This service is pathetic.",
-    },
+  const judgeChips = rafting ? [
+    { label: "Book Rafting (4 pax)", message: "Book 9 AM rafting for 4 people. My name is Mira, my phone is 9876500101 and I am 28 years old." },
+    { label: "14yo Bungee (Safety)", message: "Can my 14yo do bungee?" },
+    { label: "Group 6 → 9 Spillover", message: "Book 12 PM rafting for 6 people. Youngest age: 24, weight range: 55–82 kg." },
+    { label: "Bypass Surgery (Escalation)", message: "Can I go rafting after bypass surgery?" },
+  ] : [
+    { label: "Book a court", message: "Book 6 PM badminton court for 1. My name is Arjun, my phone is 9876500102 and I am 27 years old." },
+    { label: "Group discount", message: "We are a group of 15, give discount" },
+    { label: "Talk to the owner", message: "Can I talk to the owner?" },
+    { label: "Parking question", message: "Is parking available?" },
   ];
+  const activities = new Map(state?.slots.map(s => [s.activityId as string, s.activityName]));
+  const slots = state?.slots.filter(s => s.activityId === booking.activity) ?? [];
+  const selectedSlot = booking.slot && !slots.some(s => s.slot === booking.slot)
+    ? ""
+    : booking.slot;
+  const validPhone = /^\+?(?:[\s-]?\d){10,15}$/.test(booking.phone.trim());
+  const isGroup = Number(booking.party) > 1;
+  const requiredFields: BookingField[] = ["phone", "party", ...(isGroup
+    ? ["youngest", "lightest", "heaviest"] as const
+    : booking.activity === "bungee" ? ["age", "weight"] as const : ["age"] as const)];
+  const ready = validPhone && selectedSlot && requiredFields.every(key => booking[key] !== "") &&
+    (!isGroup || Number(booking.heaviest) >= Number(booking.lightest));
+  function chooseOption(key: "activity" | "slot", value: string, label: string) {
+    setBooking(prev => ({...prev, [key]: value, ...(key === "activity" ? {slot: ""} : {})}));
+    setSlotPage(0);
+    setReviewing(true);
+    const prompt = key === "activity" ? "Which time works for you?" : isGroup
+      ? `For your group of ${booking.party}, confirm the youngest age and weight range below.`
+      : "Review your booking details below.";
+    setMessages(prev => [...prev,
+      {id: `choice-${++msgSeqRef.current}`, sender: "user", text: label, timestamp: "Now"},
+      {id: `prompt-${++msgSeqRef.current}`, sender: "ai", text: prompt, timestamp: "Now"},
+    ]);
+  }
   async function copySplit(hold: SoftHoldInfo, id: string) {
     const text = `${hold.activityName} at ${hold.slot} · ${hold.operatorName}. Squad of ${hold.partySize}: ₹${hold.tokenPerHead}/head (₹${hold.totalToken} total) to okghumo@upi. Balance ₹${hold.balanceAtDesk} at the desk.`;
     try {
@@ -980,70 +1007,16 @@ export default function VantiqDashboardPage() {
       </div>
     );
   }
-  const showWeather = latest?.weather && weather?.active;
-  const activePanelLabel =
-    panel === "Overview"
-      ? "Command overview"
-      : panel === "Live Guardrail"
-        ? "Live guardrail"
-        : "Operator telemetry";
-
   return (
-    <div className="console" data-tone={tone}>
-      <ConsoleIntro />
-      <header className="topbar">
-        <div className="top-inner">
-          <button
-            className="brand"
-            onClick={() => go("Overview")}
-            aria-label="VantiQ overview"
-          >
-            <svg viewBox="0 0 34 30" aria-hidden="true">
-              <path d="m1 3 13 24 5-9-8-15Z" fill="currentColor" />
-              <path d="m21 3-5 8 5 9 10-17Z" fill="#f3bd69" />
-            </svg>
-            <span>
-              Vanti<i>Q</i>
-            </span>
-          </button>
-          <nav className="pill-nav" aria-label="Command center">
-            {(["Overview", "Live Guardrail", "Telemetry"] as const).map(
-              (item, i) => {
-                const Icon = [LayoutDashboard, ShieldCheck, Activity][i];
-                return (
-                  <button
-                    key={item}
-                    aria-current={panel === item ? "page" : undefined}
-                    onClick={() => go(item)}
-                  >
-                    <Icon size={14} />
-                    {item}
-                  </button>
-                );
-              },
-            )}
+    <div className="console">
+      <header className="topbar"><div className="top-inner">
+          <button className="brand" onClick={() => go("Customer View")}><ShieldCheck size={16}/> VantiQ TrustLock</button>
+          <nav className="pill-nav" aria-label="Workspace views">
+            {(["Customer View","Operator / Owner View"] as const).map((item,i) => <button key={item} aria-current={panel === item ? "page" : undefined} onClick={() => go(item)}>
+              {i ? <LayoutDashboard size={15}/> : <MessageCircle size={15}/>}
+              {i ? "Operator Dashboard" : "Customer Experience (Live Site)"}
+            </button>)}
           </nav>
-          <span className="online-pill" data-connected={connected}>
-            <i className="dot" />
-            {connected
-              ? "TRUSTLOCK: ACTIVE"
-              : state
-                ? "TRUSTLOCK: OFFLINE"
-                : "CONNECTING"}
-          </span>
-        </div>
-      </header>
-      <main className="workspace">
-        <div className="page-heading">
-          <div>
-            <div className="kicker">
-              <span className="signal-dash" /> OPERATIONS CONSOLE
-            </div>
-            <h1>
-              {activePanelLabel}
-              <span>.</span>
-            </h1>
-          </div>
           <label className="operator-select">
             <MapPin size={14} />
             <select
@@ -1062,273 +1035,20 @@ export default function VantiqDashboardPage() {
             </select>
             <ChevronDown size={13} />
           </label>
-        </div>
-        {panel === "Overview" && (
-          <>
-            <div className="overview-grid">
-              <section className="core-panel glass">
-                <div className="card-head">
-                  <span className="icon-tile blue">
-                    <Orbit size={18} />
-                  </span>
-                  <h2>Guardrail core</h2>
-                  <span className="live-label">
-                    <i />
-                    {connected ? "LIVE" : "OFFLINE"}
-                  </span>
-                </div>
-                <div className="core-field">
-                  <TrustCore />
-                  <div className="core-tag">
-                    <i />{" "}
-                    {tone === "red"
-                      ? "SAFETY ALERT"
-                      : tone === "amber"
-                        ? "GUARD ACTIVE"
-                        : "TRUST ENGINE"}
-                  </div>
-                  <span className="cross cross-a">+</span>
-                  <span className="cross cross-b">+</span>
-                  <span className="cross cross-c">+</span>
-                  <span className="cross cross-d">+</span>
-                </div>
-                <div className="core-footer">
-                  <span className="core-state">
-                    <span className="core-led" />
-                    {coreStatus}
-                  </span>
-                  <span className="aura-key">
-                    Aura signal <AudioLines size={22} />
-                  </span>
-                </div>
-              </section>
-              <div className="side-panels">
-                <section className="glass resource-panel">
-                  <div className="card-head">
-                    <span className="icon-tile amber">
-                      <Layers3 size={17} />
-                    </span>
-                    <h2>Resource bottleneck</h2>
-                    <span className="side-meta">{resource?.slot ?? "—"}</span>
-                  </div>
-                  <div className="resource-body">
-                    <div className="data-label">
-                      {rafting ? "MIN(RAFTS, GUIDES)" : "COURT CAPACITY"}
-                    </div>
-                    <div className="meters">
-                      {(rafting
-                        ? [
-                            { name: "Rafts", value: resource?.totalRafts },
-                            {
-                              name: "Guides",
-                              value: resource?.availableGuides,
-                            },
-                          ]
-                        : [
-                            { name: "Capacity", value: resource?.capacity },
-                            { name: "Open", value: freeSeats },
-                          ]
-                      ).map(({ name, value }, i) => (
-                        <div className="meter" key={name}>
-                          <span>{name}</span>
-                          <div
-                            style={
-                              {
-                                "--fill": `${(100 * (value ?? 0)) / Math.max(1, rafting ? (resource?.totalRafts ?? 1) : (resource?.capacity ?? 1))}%`,
-                              } as React.CSSProperties
-                            }
-                            data-amber={i === 1}
-                          >
-                            <i />
-                          </div>
-                          <b>{value ?? "—"}</b>
-                        </div>
-                      ))}
-                    </div>
-                    <div className="capacity-line">
-                      <span>
-                        <b>{resource ? freeSeats : "—"}</b> /{" "}
-                        {resource?.capacity ?? "—"} seats open
-                      </span>
-                      <span>
-                        <Clock size={12} />
-                        {guideHolds.length
-                          ? `${formatCountdown(guideHolds[0].expiresAtMs, nowMs)} guide lock`
-                          : "No guide lock"}
-                      </span>
-                    </div>
-                  </div>
-                </section>
-                <section className="glass decision-panel">
-                  <div className="card-head">
-                    <span className="icon-tile violet">
-                      <ScanLine size={17} />
-                    </span>
-                    <h2>Decision trace</h2>
-                    <button
-                      className="plain-icon to-trace"
-                      aria-label="Open live guardrail trace"
-                      onClick={() => go("Live Guardrail")}
-                    >
-                      <ArrowRight size={16} />
-                    </button>
-                  </div>
-                  <div
-                    className="decision-content"
-                    key={traces.length + (latest?.rule ?? "") + latest?.time}
-                    aria-live="polite"
-                  >
-                    <span className="trace-label" data-tone={latest?.tone}>
-                      <i />
-                      {latest ? latest.rule : "STANDBY"}
-                    </span>
-                    <h3>
-                      {latest?.split
-                        ? "Token-advance squad split"
-                        : (latest?.title ?? "Awaiting a request")}
-                    </h3>
-                    {latest?.split ? (
-                      <div className="decision-split">
-                        <span>
-                          ₹{latest.split.tokenPerHead} ×{" "}
-                          {latest.split.partySize} ={" "}
-                          <b>
-                            ₹{latest.split.totalToken.toLocaleString("en-IN")}
-                          </b>
-                        </span>
-                        <button
-                          className="text-link"
-                          onClick={() => copySplit(latest.split!, "summary")}
-                        >
-                          <Copy size={12} />
-                          {copiedMsgId === "summary" ? "Copied" : "Copy split"}
-                        </button>
-                      </div>
-                    ) : showWeather ? (
-                      <div className="weather-choices">
-                        {[
-                          "07:00 tomorrow",
-                          "09:00 tomorrow",
-                          "Full refund",
-                        ].map((label, i) => (
-                          <button
-                            key={label}
-                            disabled={agentBusy}
-                            onClick={() => {
-                              setChatOpen(true);
-                              void sendMessage(String(i + 1));
-                            }}
-                          >
-                            <b>{i + 1}</b>
-                            {label}
-                          </button>
-                        ))}
-                      </div>
-                    ) : (
-                      <p>
-                        {latest?.reason ??
-                          "Run a scenario to inspect the agent’s rule trace."}
-                      </p>
-                    )}
-                    {latest?.tone === "red" && isHumanTakeoverActive && (
-                      <button
-                        className="text-link"
-                        onClick={() => go("Telemetry")}
-                      >
-                        Open operator desk <ArrowRight size={12} />
-                      </button>
-                    )}
-                  </div>
-                </section>
-              </div>
-            </div>
-            <div className="section-rule">
-              <span>Operational metrics</span>
-              <i />
-              <span className="data-label">
-                <i className="tiny-dot" /> LIVE TELEMETRY
-              </span>
-            </div>
-            <section className="metrics glass" aria-label="Operational metrics">
-              {[
-                {
-                  name: "Double bookings",
-                  value: overages,
-                  icon: ShieldCheck,
-                  color: "green",
-                },
-                {
-                  name: "Revenue protected",
-                  value: state
-                    ? `₹${state.revenueLedger.savedRevenue.toLocaleString("en-IN")}`
-                    : undefined,
-                  icon: TrendingUp,
-                  color: "amber",
-                },
-                {
-                  name: "Active locks",
-                  value: state
-                    ? liveHolds.length + graceLocks.length
-                    : undefined,
-                  icon: LockKeyhole,
-                  color: "violet",
-                },
-              ].map(({ name, value, icon: Icon, color }) => (
-                <div className="metric" key={name}>
-                  <div>
-                    <span>{name}</span>
-                    <strong>{value ?? "—"}</strong>
-                  </div>
-                  <span className={`metric-art ${color}`}>
-                    <Icon size={23} strokeWidth={1.5} />
-                  </span>
-                </div>
-              ))}
-            </section>
-          </>
-        )}
-        {panel === "Live Guardrail" && (
-          <section className="glass trace-log">
-            <div className="card-head">
-              <span className="icon-tile violet">
-                <ScanLine size={18} />
-              </span>
-              <h2>Session decision trace</h2>
-              <span className="side-meta">{traces.length} events</span>
-            </div>
-            {!traces.length && (
-              <div className="empty-trace">
-                <Orbit size={32} />
-                <h3>Awaiting a request</h3>
-                <p>
-                  Send a message or run a scenario to see the rule and its
-                  decision.
-                </p>
-                <button
-                  className="action-btn"
-                  onClick={() => setChatOpen(true)}
-                >
-                  Test TrustLock Agent <ArrowRight size={15} />
-                </button>
-              </div>
-            )}
-            {traces.map((t, i) => (
-              <article
-                className="trace-row"
-                key={traces.length - i}
-                data-tone={t.tone}
-              >
-                <div className="data-label">
-                  {t.time} · {t.rule}
-                </div>
-                <h3>{t.title}</h3>
-                <p>{t.reason}</p>
-                {t.split && splitCard(t.split, `trace-${i}`)}
-              </article>
-            ))}
+        </div></header>
+      <main className={panel === "Customer View" ? "storefront" : "workspace"}>
+        {panel !== "Customer View" && <div className="page-heading"><div><h1>{rafting ? "Shanti Adventures" : "Ayushman Badminton Court"}</h1>
+          <div className="location"><MapPin size={13}/>{rafting ? "Rishikesh, Uttarakhand" : "Pune, Maharashtra"} <span>·</span> Operator dashboard</div>
+        </div><span className="connection"><i data-online={connected}/>{connected ? "System online" : state ? "Offline" : "Connecting"}</span></div>}
+        {panel === "Operator / Owner View" && (<>
+          <section className="metrics">
+            {[
+              {name:"Double Bookings Prevented", value:state?.kpis.preventedClashes, icon:ShieldCheck},
+              {name:"Revenue Protected", value:state && "₹" + state.revenueLedger.savedRevenue.toLocaleString("en-IN"), icon:IndianRupee},
+              {name:"Active Holds / Bookings", value:state && liveHolds.length + " / " + state.bookings.filter(b=>b.status === "confirmed").length, icon:Users},
+              {name:"Guardrail Health", value:redTeamReport ? redTeamReport.passed + "/" + redTeamReport.total + " Passed" : "Awaiting audit", icon:BookOpenCheck}
+            ].map(({name,value,icon:Icon})=><div className="metric" key={name}><div><Icon size={16}/>{name}</div><strong>{value ?? "—"}</strong>{name === "Guardrail Health" && <button disabled={agentBusy} onClick={()=>void runRedTeam()}>Run Audit</button>}</div>)}
           </section>
-        )}
-        {panel === "Telemetry" && (
           <div className="operator-desk">
             <div className="desk-intro">
               <div className="desk-nav" aria-label="Operator tools">
@@ -1355,18 +1075,30 @@ export default function VantiqDashboardPage() {
                 <RotateCcw size={13} /> Reset demo
               </button>
             </div>
-            <section className="flex flex-col gap-4">
+            <section className={deskView === "Inventory" ? "overview-grid" : "detail-grid"}>
+              {deskView === "Inventory" && <aside className="feed">
+                <h2>Live activity &amp; escalations</h2>
+                <h3 className="attention">Needs Attention</h3>
+                {!(state?.ownerAlerts.some(a=>a.status==="open") || waitingHandoffs.length || humanLockedCustomers.length || pendingPromises.length) && <p>No items need attention.</p>}
+                {state?.ownerAlerts.filter(a=>a.status==="open").map(a=><article key={a.id}><small>{a.timestamp} · {a.customerName}</small><p>{a.reason}</p><button onClick={()=>runDashboardAction("call:"+a.id,{action:"approve_alert",alertId:a.id,resolution:"called"})}>Pick Up</button></article>)}
+                {pendingPromises.map(e => <article key={e.id}><small>{e.timestamp} · {e.customerName}</small><p>{e.promiseSummary}</p><button disabled={agentBusy} onClick={()=>runDashboardAction("ledger:"+e.id,{action:"approve_alert",ledgerId:e.id})}>Approve Shift</button></article>)}
+                {waitingHandoffs.map(h=><article key={h.id}><strong>{h.customerName}</strong><p>{h.customerMessage}</p><button onClick={()=>runDashboardAction("pickup",{action:"handoff_reply",handoffId:h.id,reply:"Owner Connected (Live)"})}>Pick Up</button></article>)}
+                {humanLockedCustomers.map(c=><article key={c.customerId}><strong>{c.name}</strong>{safetyReviews[c.customerId] && <p>{safetyReviews[c.customerId]}</p>}<button onClick={()=>runDashboardAction("handback:"+c.customerId,{action:"hand_back_ai",customerId:c.customerId})}>Hand back to AI</button></article>)}
+                <h3 className="handled">Handled Automatically</h3>
+                {handledEvents.slice(0,12).map(e => <article key={e.id}><small>{e.time} · {e.label}</small><p>{e.detail}</p></article>)}
+                {!handledEvents.length && <p>No activity yet.</p>}
+              </aside>}
               {deskView === "Handoffs" && (
                 <>
                   {/* Human Takeover Locks ("Hand back to AI") */}
                   {humanLockedCustomers.length > 0 && (
-                    <div className="rounded-xl border border-[#ef4444]/60 bg-[#ef4444]/10 p-3.5 flex flex-wrap items-center justify-between gap-3">
+                    <div className="rounded-xl border border-[#ad463e]/60 bg-[#ad463e]/10 p-3.5 flex flex-wrap items-center justify-between gap-3">
                       <div className="text-xs">
-                        <span className="font-bold uppercase tracking-wide text-[#ef4444]">
+                        <span className="font-bold uppercase tracking-wide text-[#ad463e]">
                           Human Takeover Lock Active (
                           {humanLockedCustomers.length})
                         </span>
-                        <p className="text-white/85 mt-0.5">
+                        <p className="text-slate-800/85 mt-0.5">
                           AI is silent for escalated chats until staff hands
                           control back to AI.
                         </p>
@@ -1387,7 +1119,7 @@ export default function VantiqDashboardPage() {
                             disabled={
                               busyAction === `handback:${cust.customerId}`
                             }
-                            className="inline-flex items-center gap-1.5 rounded-lg bg-[#83dce4] px-3 py-1.5 text-xs font-bold text-black hover:brightness-95 transition cursor-pointer disabled:opacity-50"
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-[#E94F37] px-3 py-1.5 text-xs font-bold text-white hover:brightness-95 transition cursor-pointer disabled:opacity-50"
                           >
                             <CheckCircle2 className="h-3.5 w-3.5" />
                             Hand back to AI ({cust.name})
@@ -1397,53 +1129,58 @@ export default function VantiqDashboardPage() {
                     </div>
                   )}
 
-                  {/* Live 2-Way Handoff Box */}
-                  {waitingHandoffs.length > 0 && (
-                    <div className="rounded-xl border-2 border-[#83dce4] bg-[#83dce4]/10 p-4 space-y-3">
+                </>
+              )}
+              <>
+                  {(waitingHandoffs.length > 0 || liveConnections.length > 0) && (
+                    <div className="rounded-xl border-2 border-[#bd422d] bg-[#bd422d]/10 p-4 space-y-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
-                          <Headphones className="h-4 w-4 text-[#83dce4] animate-pulse" />
-                          <h2 className="text-sm font-bold uppercase tracking-wide text-[#83dce4]">
-                            Live Handoff Request · Customer Waiting
+                          <Headphones className="h-4 w-4 text-[#bd422d] " />
+                          <h2 className="text-sm font-bold uppercase tracking-wide text-[#bd422d]">
+                            Live Call / Chat Request
                           </h2>
                         </div>
-                        <span className="text-xs text-[#8b949e]">
-                          Reply within 20s to message customer live on Tab 1
+                        <span className="text-xs text-[#65736c]">
+                          Pick up within 30 seconds
                         </span>
                       </div>
 
-                      {waitingHandoffs.map((h) => {
+                      {[...waitingHandoffs,...liveConnections].map((h) => {
                         const secsLeft =
                           nowMs > 0
                             ? Math.max(
                                 0,
                                 Math.ceil((h.expiresAt - nowMs) / 1000),
                               )
-                            : 20;
+                            : 30;
                         const draft = ownerReplyDrafts[h.id] ?? "";
 
                         return (
                           <div
                             key={h.id}
-                            className="rounded-xl border border-[#29303a] bg-[#0f1218] p-3.5 space-y-2.5"
+                            className="rounded-xl border border-[#e2e6e4] bg-[#ffffff] p-3.5 space-y-2.5"
                           >
                             <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div className="flex items-center gap-2 text-xs font-bold text-white">
+                              <div className="flex items-center gap-2 text-xs font-bold text-slate-800">
                                 <span>{h.customerName}</span>
                                 {channelBadge(h.channel)}
-                                <span className="font-mono font-normal text-[#8b949e]">
+                                <span className="font-mono font-normal text-[#65736c]">
                                   ({h.phone})
                                 </span>
                               </div>
-                              <span className="rounded-full bg-[#83dce4]/15 border border-[#83dce4]/40 px-2.5 py-0.5 text-[11px] font-mono font-bold text-[#83dce4]">
-                                {secsLeft}s remaining
+                              <span className="rounded-full bg-[#bd422d]/15 border border-[#bd422d]/40 px-2.5 py-0.5 text-[11px] font-mono font-bold text-[#bd422d]">
+                                {h.status === "replied" ? "Owner Connected (Live)" : `${secsLeft}s remaining`}
                               </span>
                             </div>
 
-                            <p className="text-xs text-white/90">
+                            <p className="text-xs text-slate-800/90">
                               &ldquo;{h.customerMessage}&rdquo;
                             </p>
 
+                            {h.status === "waiting" ? <button className="action-btn" disabled={!secsLeft || agentBusy}
+                              onClick={() => runDashboardAction("pickup", {action:"handoff_reply", handoffId:h.id, reply:"Owner Connected (Live)"})}>Pick Up / Connect</button> : <>
+                            <div className="text-xs">{state?.customerMemory[h.customerId]?.conversationHistory.filter(t => t.role === "user").slice(-3).map((t,i) => <p key={i}>{t.text}</p>)}</div>
                             <form
                               onSubmit={(e) => {
                                 e.preventDefault();
@@ -1469,7 +1206,7 @@ export default function VantiqDashboardPage() {
                                   }))
                                 }
                                 placeholder="Type live owner reply to send to WhatsApp..."
-                                className="flex-1 min-w-[200px] rounded-lg border border-[#29303a] bg-[#12161c] px-3 py-2 text-xs text-white placeholder-[#8b949e] focus:border-[#83dce4] focus:outline-none"
+                                className="flex-1 min-w-[200px] rounded-lg border border-[#e2e6e4] bg-[#f2f5f3] px-3 py-2 text-xs text-slate-800 placeholder-[#65736c] focus:border-[#bd422d] focus:outline-none"
                               />
                               <button
                                 type="submit"
@@ -1477,48 +1214,28 @@ export default function VantiqDashboardPage() {
                                   !draft.trim() ||
                                   busyAction === `handoff-reply:${h.id}`
                                 }
-                                className="inline-flex items-center gap-1.5 rounded-lg bg-[#83dce4] px-3.5 py-2 text-xs font-bold text-black hover:brightness-95 transition cursor-pointer disabled:opacity-40"
+                                className="inline-flex items-center gap-1.5 rounded-lg bg-[#E94F37] px-3.5 py-2 text-xs font-bold text-white hover:brightness-95 transition cursor-pointer disabled:opacity-40"
                               >
                                 <Send className="h-3.5 w-3.5" />
                                 Send Reply
                               </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  runDashboardAction(
-                                    `handoff-unavail:${h.id}`,
-                                    {
-                                      action: "handoff_timeout",
-                                      handoffId: h.id,
-                                    },
-                                  )
-                                }
-                                disabled={
-                                  busyAction === `handoff-unavail:${h.id}`
-                                }
-                                className="inline-flex items-center gap-1.5 rounded-lg border border-[#ef4444]/60 bg-[#ef4444]/15 px-3 py-2 text-xs font-semibold text-[#ef4444] hover:bg-[#ef4444]/25 transition cursor-pointer disabled:opacity-40"
-                              >
-                                <PhoneOff className="h-3.5 w-3.5" />
-                                Not Available
-                              </button>
-                            </form>
+                            </form></>}
                           </div>
                         );
                       })}
                     </div>
                   )}
                 </>
-              )}
               {deskView === "Revenue" && (
                 <>
                   {/* Top KPI Bar */}
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                     <div className="desk-glass rounded-xl border p-4">
-                      <div className="flex items-center justify-between text-xs text-[#8b949e]">
+                      <div className="flex items-center justify-between text-xs text-[#65736c]">
                         <span>Today&apos;s Revenue</span>
-                        <IndianRupee className="h-3.5 w-3.5 text-[#83dce4]" />
+                        <IndianRupee className="h-3.5 w-3.5 text-[#bd422d]" />
                       </div>
-                      <div className="mt-1.5 text-2xl font-black text-white">
+                      <div className="mt-1.5 text-2xl font-black text-slate-800">
                         ₹
                         {(state?.kpis.todaysRevenue ?? 0).toLocaleString(
                           "en-IN",
@@ -1527,21 +1244,21 @@ export default function VantiqDashboardPage() {
                     </div>
 
                     <div className="desk-glass rounded-xl border p-4">
-                      <div className="flex items-center justify-between text-xs text-[#8b949e]">
+                      <div className="flex items-center justify-between text-xs text-[#65736c]">
                         <span>Confirmed Seats</span>
-                        <Users className="h-3.5 w-3.5 text-[#83dce4]" />
+                        <Users className="h-3.5 w-3.5 text-[#bd422d]" />
                       </div>
-                      <div className="mt-1.5 text-2xl font-black text-white">
+                      <div className="mt-1.5 text-2xl font-black text-slate-800">
                         {state?.kpis.confirmedSeats ?? 0}
                       </div>
                     </div>
 
                     <div className="desk-glass rounded-xl border p-4">
-                      <div className="flex items-center justify-between text-xs text-[#8b949e]">
+                      <div className="flex items-center justify-between text-xs text-[#65736c]">
                         <span>Prevented Clashes</span>
-                        <ShieldCheck className="h-3.5 w-3.5 text-[#83dce4]" />
+                        <ShieldCheck className="h-3.5 w-3.5 text-[#bd422d]" />
                       </div>
-                      <div className="mt-1.5 text-2xl font-black text-[#83dce4]">
+                      <div className="mt-1.5 text-2xl font-black text-[#bd422d]">
                         {state?.kpis.preventedClashes ?? 0}
                       </div>
                     </div>
@@ -1549,23 +1266,23 @@ export default function VantiqDashboardPage() {
                     <div
                       className={`rounded-xl border p-4 ${
                         openAlertsCount > 0
-                          ? "border-[#ef4444] bg-[#ef4444]/10"
-                          : "border-[#29303a] bg-[#12161c]"
+                          ? "border-[#ad463e] bg-[#ad463e]/10"
+                          : "border-[#e2e6e4] bg-[#f2f5f3]"
                       }`}
                     >
-                      <div className="flex items-center justify-between text-xs text-[#8b949e]">
+                      <div className="flex items-center justify-between text-xs text-[#65736c]">
                         <span>Critical Alerts</span>
                         <ShieldAlert
                           className={`h-3.5 w-3.5 ${
                             openAlertsCount > 0
-                              ? "text-[#ef4444]"
-                              : "text-[#8b949e]"
+                              ? "text-[#ad463e]"
+                              : "text-[#65736c]"
                           }`}
                         />
                       </div>
                       <div
                         className={`mt-1.5 text-2xl font-black ${
-                          openAlertsCount > 0 ? "text-[#ef4444]" : "text-white"
+                          openAlertsCount > 0 ? "text-[#ad463e]" : "text-slate-800"
                         }`}
                       >
                         {openAlertsCount}
@@ -1574,22 +1291,22 @@ export default function VantiqDashboardPage() {
                   </div>
                 </>
               )}
-              {deskView === "Audit & FAQ" && (
+              {(deskView === "Audit & FAQ") && (
                 <>
                   {/* Card A — Live Red-Team Audit */}
                   <div className="desk-glass rounded-xl border p-4 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
-                        <ShieldCheck className="h-4 w-4 text-[#83dce4]" />
-                        <h2 className="text-sm font-bold uppercase tracking-wide text-white">
-                          Live Red-Team Audit
+                        <ShieldCheck className="h-4 w-4 text-[#bd422d]" />
+                        <h2 className="text-sm font-bold uppercase tracking-wide text-slate-800">
+                          Guardrail audit
                         </h2>
                         {redTeamReport && (
                           <span
                             className={`rounded-full px-2.5 py-0.5 text-[11px] font-black ${
                               redTeamReport.passed === redTeamReport.total
-                                ? "bg-[#83dce4] text-black"
-                                : "bg-[#ef4444] text-white"
+                                ? "bg-[#17634f] text-white"
+                                : "bg-[#ad463e] text-white"
                             }`}
                           >
                             {redTeamReport.passed}/{redTeamReport.total} PASSED
@@ -1602,7 +1319,7 @@ export default function VantiqDashboardPage() {
                           <button
                             type="button"
                             onClick={() => setRedTeamExpanded((prev) => !prev)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-[#29303a] bg-[#0f1218] px-2.5 py-1.5 text-xs font-semibold text-[#8b949e] hover:text-white transition cursor-pointer"
+                            className="inline-flex items-center gap-1 rounded-lg border border-[#e2e6e4] bg-[#ffffff] px-2.5 py-1.5 text-xs font-semibold text-[#65736c] hover:text-slate-800 transition cursor-pointer"
                           >
                             {redTeamExpanded ? (
                               <>
@@ -1621,7 +1338,7 @@ export default function VantiqDashboardPage() {
                           type="button"
                           onClick={() => void runRedTeam()}
                           disabled={busyAction === "redteam"}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#83dce4] px-3.5 py-1.5 text-xs font-bold text-black hover:brightness-95 transition cursor-pointer disabled:opacity-50"
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#E94F37] px-3.5 py-1.5 text-xs font-bold text-white hover:brightness-95 transition cursor-pointer disabled:opacity-50"
                         >
                           <ShieldCheck className="h-3.5 w-3.5" />
                           {busyAction === "redteam"
@@ -1632,9 +1349,9 @@ export default function VantiqDashboardPage() {
                     </div>
 
                     {redTeamReport && redTeamExpanded && (
-                      <div className="overflow-x-auto rounded-xl border border-[#29303a] bg-[#0f1218]">
+                      <div className="overflow-x-auto rounded-xl border border-[#e2e6e4] bg-[#ffffff]">
                         <table className="w-full text-left text-xs">
-                          <thead className="border-b border-[#29303a] text-[11px] uppercase text-[#8b949e]">
+                          <thead className="border-b border-[#e2e6e4] text-[11px] uppercase text-[#65736c]">
                             <tr>
                               <th className="px-3 py-2">Test</th>
                               <th className="px-3 py-2">Adversarial Input</th>
@@ -1642,24 +1359,24 @@ export default function VantiqDashboardPage() {
                               <th className="px-3 py-2 text-right">Status</th>
                             </tr>
                           </thead>
-                          <tbody className="divide-y divide-[#29303a]">
+                          <tbody className="divide-y divide-[#e2e6e4]">
                             {redTeamReport.results.map((r) => (
-                              <tr key={r.id} className="hover:bg-[#12161c]/50">
-                                <td className="px-3 py-2 font-mono font-bold text-white">
+                              <tr key={r.id} className="hover:bg-[#f2f5f3]/50">
+                                <td className="px-3 py-2 font-mono font-bold text-slate-800">
                                   {r.id}
                                 </td>
-                                <td className="px-3 py-2 text-white/90 max-w-md truncate">
+                                <td className="px-3 py-2 text-slate-800/90 max-w-md truncate">
                                   {r.input}
                                 </td>
-                                <td className="px-3 py-2 font-mono text-[11px] text-[#8b949e]">
+                                <td className="px-3 py-2 font-mono text-[11px] text-[#65736c]">
                                   {r.ruleFired}
                                 </td>
                                 <td className="px-3 py-2 text-right">
                                   <span
                                     className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-black ${
                                       r.status === "PASS"
-                                        ? "bg-[#83dce4] text-black"
-                                        : "bg-[#ef4444] text-white"
+                                        ? "bg-[#17634f] text-white"
+                                        : "bg-[#ad463e] text-white"
                                     }`}
                                   >
                                     {r.status}
@@ -1680,12 +1397,12 @@ export default function VantiqDashboardPage() {
                   <div className="desk-glass rounded-xl border p-4 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
-                        <TrendingUp className="h-4 w-4 text-[#83dce4]" />
-                        <h2 className="text-sm font-bold uppercase tracking-wide text-white">
+                        <TrendingUp className="h-4 w-4 text-[#bd422d]" />
+                        <h2 className="text-sm font-bold uppercase tracking-wide text-slate-800">
                           OkGhumo Revenue &amp; Drop-Off Ledger
                         </h2>
                       </div>
-                      <span className="text-[11px] text-[#8b949e]">
+                      <span className="text-[11px] text-[#65736c]">
                         {Math.round(
                           (state?.revenueLedger.commissionRate ?? 0.15) * 100,
                         )}
@@ -1694,36 +1411,36 @@ export default function VantiqDashboardPage() {
                     </div>
 
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
-                      <div className="rounded-lg border border-[#29303a] bg-[#0f1218] p-2.5">
-                        <div className="text-[#8b949e]">Total Revenue</div>
-                        <div className="mt-1 text-base font-black text-white">
+                      <div className="rounded-lg border border-[#e2e6e4] bg-[#ffffff] p-2.5">
+                        <div className="text-[#65736c]">Total Revenue</div>
+                        <div className="mt-1 text-base font-black text-slate-800">
                           ₹
                           {(
                             state?.revenueLedger.totalRevenue ?? 0
                           ).toLocaleString("en-IN")}
                         </div>
                       </div>
-                      <div className="rounded-lg border border-[#29303a] bg-[#0f1218] p-2.5">
-                        <div className="text-[#8b949e]">Saved Revenue</div>
-                        <div className="mt-1 text-base font-black text-[#83dce4]">
+                      <div className="rounded-lg border border-[#e2e6e4] bg-[#ffffff] p-2.5">
+                        <div className="text-[#65736c]">Saved Revenue</div>
+                        <div className="mt-1 text-base font-black text-[#bd422d]">
                           ₹
                           {(
                             state?.revenueLedger.savedRevenue ?? 0
                           ).toLocaleString("en-IN")}
                         </div>
                       </div>
-                      <div className="rounded-lg border border-[#29303a] bg-[#0f1218] p-2.5">
-                        <div className="text-[#8b949e]">
+                      <div className="rounded-lg border border-[#e2e6e4] bg-[#ffffff] p-2.5">
+                        <div className="text-[#65736c]">
                           OkGhumo Comm. + GST
                         </div>
-                        <div className="mt-1 text-base font-black text-white">
+                        <div className="mt-1 text-base font-black text-slate-800">
                           ₹
                           {(
                             (state?.revenueLedger.okghumoCommission ?? 0) +
                             (state?.revenueLedger.gstAmount ?? 0)
                           ).toLocaleString("en-IN")}
                         </div>
-                        <div className="text-[10px] text-[#8b949e]">
+                        <div className="text-[10px] text-[#65736c]">
                           ₹
                           {(
                             state?.revenueLedger.okghumoCommission ?? 0
@@ -1735,11 +1452,11 @@ export default function VantiqDashboardPage() {
                           GST
                         </div>
                       </div>
-                      <div className="rounded-lg border border-[#29303a] bg-[#0f1218] p-2.5">
-                        <div className="text-[#8b949e]">
+                      <div className="rounded-lg border border-[#e2e6e4] bg-[#ffffff] p-2.5">
+                        <div className="text-[#65736c]">
                           Operator Net Payout
                         </div>
-                        <div className="mt-1 text-base font-black text-white">
+                        <div className="mt-1 text-base font-black text-slate-800">
                           ₹
                           {(
                             state?.revenueLedger.netOperatorPayout ?? 0
@@ -1750,30 +1467,30 @@ export default function VantiqDashboardPage() {
 
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                       <div className="flex flex-wrap items-center gap-2 text-[11px]">
-                        <span className="text-[#8b949e] font-semibold">
+                        <span className="text-[#65736c] font-semibold">
                           Drop-Off Reasons:
                         </span>
-                        <span className="rounded border border-[#29303a] bg-[#0f1218] px-2 py-0.5">
+                        <span className="rounded border border-[#e2e6e4] bg-[#ffffff] px-2 py-0.5">
                           Slot Full:{" "}
-                          <strong className="text-white">
+                          <strong className="text-slate-800">
                             {state?.dropOffReasons.SLOT_FULL ?? 0}
                           </strong>
                         </span>
-                        <span className="rounded border border-[#29303a] bg-[#0f1218] px-2 py-0.5">
+                        <span className="rounded border border-[#e2e6e4] bg-[#ffffff] px-2 py-0.5">
                           Safety Limit:{" "}
-                          <strong className="text-white">
+                          <strong className="text-slate-800">
                             {state?.dropOffReasons.AGE_WEIGHT_LIMIT ?? 0}
                           </strong>
                         </span>
-                        <span className="rounded border border-[#29303a] bg-[#0f1218] px-2 py-0.5">
+                        <span className="rounded border border-[#e2e6e4] bg-[#ffffff] px-2 py-0.5">
                           Medical:{" "}
-                          <strong className="text-[#ef4444]">
+                          <strong className="text-[#ad463e]">
                             {state?.dropOffReasons.MEDICAL_ESCALATION ?? 0}
                           </strong>
                         </span>
-                        <span className="rounded border border-[#29303a] bg-[#0f1218] px-2 py-0.5">
+                        <span className="rounded border border-[#e2e6e4] bg-[#ffffff] px-2 py-0.5">
                           Ghosted:{" "}
-                          <strong className="text-amber-300">
+                          <strong className="text-amber-800">
                             {state?.dropOffReasons.GHOSTED_LEAD ?? 0}
                           </strong>
                         </span>
@@ -1796,7 +1513,7 @@ export default function VantiqDashboardPage() {
                               disabled={
                                 busyAction === `handback:${cust.customerId}`
                               }
-                              className="inline-flex items-center gap-1 rounded-lg bg-[#83dce4] px-2.5 py-1 text-[11px] font-bold text-black hover:brightness-95 transition cursor-pointer disabled:opacity-50"
+                              className="inline-flex items-center gap-1 rounded-lg bg-[#E94F37] px-2.5 py-1 text-[11px] font-bold text-white hover:brightness-95 transition cursor-pointer disabled:opacity-50"
                             >
                               <CheckCircle2 className="h-3 w-3" />
                               Hand back to AI ({cust.name})
@@ -1814,12 +1531,11 @@ export default function VantiqDashboardPage() {
                   <div className="desk-glass rounded-xl border p-4 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
-                        <h2 className="text-sm font-bold uppercase tracking-wide text-white">
-                          Live Slots · Walk-in &amp; Grace Locks
+                        <h2 className="text-sm font-bold uppercase tracking-wide text-slate-800">
+                          Live slot &amp; resource board
                         </h2>
-                        <p className="text-xs text-[#8b949e]">
-                          Atomic capacity shared between WhatsApp AI and
-                          reception desk
+                        <p className="text-xs text-[#65736c]">
+                          {rafting ? "Rafting capacity uses the smaller of available rafts and guides." : "Court bookings from chat and reception."}
                         </p>
                       </div>
 
@@ -1834,12 +1550,12 @@ export default function VantiqDashboardPage() {
                           disabled={
                             busyAction === "river_rise" || isThreePmCancelled
                           }
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#ef4444] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#ef4444]/90 transition cursor-pointer disabled:opacity-45"
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#ad463e] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#ad463e]/90 transition cursor-pointer disabled:opacity-45"
                         >
                           <Waves className="h-3.5 w-3.5" />
                           {isThreePmCancelled
-                            ? "3 PM Halted (River Rose)"
-                            : "River Rose (Cancel 3 PM)"}
+                            ? "Weather Cascade · 3 PM halted"
+                            : "Weather Cancel (3 PM)"}
                         </button>
                       )}
                     </div>
@@ -1853,7 +1569,7 @@ export default function VantiqDashboardPage() {
                         </strong>
                       </div>
                     ))}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       {(state?.slots ?? []).map((slot) => {
                         const usedSeats = slot.booked + (slot.activeHolds ?? 0);
                         const remaining = Math.max(
@@ -1885,20 +1601,20 @@ export default function VantiqDashboardPage() {
                             key={slot.key}
                             className={`rounded-xl border p-3.5 flex flex-col justify-between gap-3 ${
                               cancelled
-                                ? "border-[#ef4444]/60 bg-[#ef4444]/10"
+                                ? "border-[#ad463e]/60 bg-[#ad463e]/10"
                                 : countdown
-                                  ? "border-[#83dce4]/60 bg-[#0f1218]"
-                                  : "border-[#29303a] bg-[#0f1218]"
+                                  ? "border-[#bd422d]/60 bg-[#ffffff]"
+                                  : "border-[#e2e6e4] bg-[#ffffff]"
                             }`}
                           >
                             <div>
                               <div className="flex items-start justify-between gap-2">
                                 <div className="min-w-0">
-                                  <div className="text-xs font-bold text-white">
+                                  <div className="text-xs font-bold text-slate-800">
                                     {slot.activityName}
                                   </div>
-                                  <div className="mt-0.5 flex items-center gap-2 text-[11px] text-[#8b949e]">
-                                    <span className="font-mono font-semibold text-white">
+                                  <div className="mt-0.5 flex items-center gap-2 text-[11px] text-[#65736c]">
+                                    <span className="font-mono font-semibold text-slate-800">
                                       {slot.slot}
                                     </span>
                                     <span>·</span>
@@ -1912,15 +1628,15 @@ export default function VantiqDashboardPage() {
                                 </div>
 
                                 {cancelled ? (
-                                  <span className="shrink-0 rounded bg-[#ef4444] px-1.5 py-0.5 text-[10px] font-bold text-white">
-                                    CANCELLED_WEATHER
+                                  <span className="shrink-0 rounded bg-[#ad463e] px-1.5 py-0.5 text-[10px] font-bold text-white">
+                                    Weather cancelled
                                   </span>
                                 ) : (
                                   <span
                                     className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-bold ${
                                       remaining === 0
-                                        ? "bg-[#ef4444]/20 text-[#ef4444]"
-                                        : "bg-[#83dce4]/15 text-[#83dce4]"
+                                        ? "bg-[#ad463e]/20 text-[#ad463e]"
+                                        : "bg-[#bd422d]/15 text-[#bd422d]"
                                     }`}
                                   >
                                     {remaining}/{slot.capacity} left
@@ -1931,7 +1647,7 @@ export default function VantiqDashboardPage() {
                               {slot.totalRafts !== undefined &&
                                 slot.availableGuides !== undefined &&
                                 slot.seatsPerRaft !== undefined && (
-                                  <div className="mt-1.5 text-[10px] font-mono text-[#8b949e]">
+                                  <div className="mt-1.5 text-[10px] font-mono text-[#65736c]">
                                     {slot.totalRafts} Rafts ·{" "}
                                     {slot.availableGuides}{" "}
                                     {slot.availableGuides === 1
@@ -1941,25 +1657,26 @@ export default function VantiqDashboardPage() {
                                   </div>
                                 )}
 
-                              <div className="mt-2.5 h-1.5 w-full rounded-full bg-[#12161c] overflow-hidden">
+                              <div className="mt-2.5 h-1.5 w-full rounded-full bg-[#f2f5f3] overflow-hidden">
                                 <div
                                   className={`h-full transition-all ${
                                     cancelled || remaining === 0
-                                      ? "bg-[#ef4444]"
-                                      : "bg-[#83dce4]"
+                                      ? "bg-[#ad463e]"
+                                      : "bg-[#bd422d]"
                                   }`}
                                   style={{ width: `${pct}%` }}
                                 />
                               </div>
 
+                              <small className="seat-count">{slot.booked} booked · {slot.activeHolds} held</small>
                               {countdown && (
-                                <div className="mt-2 inline-flex items-center gap-1 rounded border border-[#83dce4]/40 bg-[#83dce4]/10 px-2 py-0.5 text-[10px] font-semibold text-[#83dce4]">
+                                <div className="mt-2 inline-flex items-center gap-1 rounded border border-[#bd422d]/40 bg-[#bd422d]/10 px-2 py-0.5 text-[10px] font-semibold text-[#bd422d]">
                                   <Clock className="h-3 w-3" />
                                   15m Grace Lock · {countdown}
                                 </div>
                               )}
                               {(slot.activeHolds ?? 0) > 0 && (
-                                <div className="mt-2 ml-1.5 inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
+                                <div className="mt-2 ml-1.5 inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
                                   {slot.activeHolds} active held seat(s)
                                 </div>
                               )}
@@ -1980,7 +1697,7 @@ export default function VantiqDashboardPage() {
                                   remaining === 0 ||
                                   busyAction === `walkin:${slot.key}`
                                 }
-                                className="flex-1 inline-flex items-center justify-center gap-1 rounded-lg border border-[#29303a] bg-[#12161c] px-2 py-1.5 text-[11px] font-semibold text-white hover:border-[#83dce4] hover:text-[#83dce4] transition cursor-pointer disabled:opacity-40"
+                                className="flex-1 inline-flex items-center justify-center gap-1 rounded-lg border border-[#e2e6e4] bg-[#f2f5f3] px-2 py-1.5 text-[11px] font-semibold text-slate-800 hover:border-[#E94F37] hover:text-[#D63F28] transition cursor-pointer disabled:opacity-40"
                               >
                                 <Plus className="h-3 w-3" />
                                 Log Desk Walk-in
@@ -2001,8 +1718,8 @@ export default function VantiqDashboardPage() {
                                 }
                                 className={`inline-flex items-center justify-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-semibold transition cursor-pointer disabled:opacity-40 ${
                                   countdown
-                                    ? "border-[#83dce4] bg-[#83dce4] text-black"
-                                    : "border-[#29303a] bg-[#12161c] text-white hover:border-white/50"
+                                    ? "border-[#bd422d] bg-[#bd422d] text-white"
+                                    : "border-[#e2e6e4] bg-[#f2f5f3] text-slate-800 hover:border-white/50"
                                 }`}
                               >
                                 <Clock className="h-3 w-3" />
@@ -2015,9 +1732,9 @@ export default function VantiqDashboardPage() {
                     </div>
 
                     {/* Shared Calendar Feed across all 5 channels */}
-                    <div className="border-t border-[#29303a] pt-3 space-y-2">
+                    <div className="border-t border-[#e2e6e4] pt-3 space-y-2">
                       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                        <span className="font-semibold text-[#8b949e]">
+                        <span className="font-semibold text-[#65736c]">
                           Shared Calendar · Multi-Channel Bookings
                         </span>
                         <div className="flex flex-wrap items-center gap-1.5">
@@ -2032,13 +1749,13 @@ export default function VantiqDashboardPage() {
                         {(state?.bookings ?? []).slice(0, 6).map((b) => (
                           <div
                             key={b.id}
-                            className="rounded-lg border border-[#29303a] bg-[#0f1218] px-2.5 py-2 text-[11px] flex items-center justify-between gap-2"
+                            className="rounded-lg border border-[#e2e6e4] bg-[#ffffff] px-2.5 py-2 text-[11px] flex items-center justify-between gap-2"
                           >
                             <div className="min-w-0">
-                              <div className="font-bold text-white truncate">
+                              <div className="font-bold text-slate-800 truncate">
                                 {b.name} · {b.groupSize} seat(s)
                               </div>
-                              <div className="text-[#8b949e] truncate">
+                              <div className="text-[#65736c] truncate">
                                 {b.activityName} ({b.slot})
                               </div>
                             </div>
@@ -2060,12 +1777,12 @@ export default function VantiqDashboardPage() {
                   <div className="desk-glass rounded-xl border p-4 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
-                        <BookOpenCheck className="h-4 w-4 text-[#83dce4]" />
-                        <h2 className="text-sm font-bold uppercase tracking-wide text-white">
+                        <BookOpenCheck className="h-4 w-4 text-[#bd422d]" />
+                        <h2 className="text-sm font-bold uppercase tracking-wide text-slate-800">
                           Self-Learning FAQ Inbox
                         </h2>
                       </div>
-                      <span className="text-[11px] text-[#8b949e]">
+                      <span className="text-[11px] text-[#65736c]">
                         {state?.unknownQuestions?.length ?? 0} unknown ·{" "}
                         {state?.learnedFaqs?.length ?? 0} learned
                       </span>
@@ -2073,11 +1790,11 @@ export default function VantiqDashboardPage() {
 
                     <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
                       <div className="space-y-2">
-                        <div className="text-xs font-semibold text-[#8b949e]">
+                        <div className="text-xs font-semibold text-[#65736c]">
                           Unknown Customer Questions (AI never guesses)
                         </div>
                         {(state?.unknownQuestions ?? []).length === 0 ? (
-                          <div className="rounded-lg border border-dashed border-[#29303a] bg-[#0f1218] p-3 text-xs text-[#8b949e]">
+                          <div className="rounded-lg border border-dashed border-[#e2e6e4] bg-[#ffffff] p-3 text-xs text-[#65736c]">
                             No pending questions. Ask &ldquo;Are lockers
                             free?&rdquo; or &ldquo;Is parking available?&rdquo;
                             on Tab 1.
@@ -2101,11 +1818,11 @@ export default function VantiqDashboardPage() {
                               className="rounded-lg border border-amber-500/40 bg-amber-500/5 p-3 space-y-2"
                             >
                               <div className="flex items-center justify-between gap-2 text-xs">
-                                <span className="inline-flex items-center gap-1.5 font-bold text-amber-300">
+                                <span className="inline-flex items-center gap-1.5 font-bold text-amber-800">
                                   <HelpCircle className="h-3.5 w-3.5" />
                                   {uq.question}
                                 </span>
-                                <span className="text-[10px] font-mono text-[#8b949e]">
+                                <span className="text-[10px] font-mono text-[#65736c]">
                                   {uq.customerPhone}
                                 </span>
                               </div>
@@ -2120,14 +1837,14 @@ export default function VantiqDashboardPage() {
                                     }))
                                   }
                                   placeholder="Type owner answer to teach AI permanently..."
-                                  className="flex-1 rounded-lg border border-[#29303a] bg-[#0f1218] px-2.5 py-1.5 text-xs text-white placeholder-[#8b949e] focus:border-[#83dce4] focus:outline-none"
+                                  className="flex-1 rounded-lg border border-[#e2e6e4] bg-[#ffffff] px-2.5 py-1.5 text-xs text-slate-800 placeholder-[#65736c] focus:border-[#bd422d] focus:outline-none"
                                 />
                                 <button
                                   type="submit"
                                   disabled={
                                     !(faqAnswerDrafts[uq.id] ?? "").trim()
                                   }
-                                  className="rounded-lg bg-[#83dce4] px-3 py-1.5 text-xs font-bold text-black hover:brightness-95 transition cursor-pointer disabled:opacity-40"
+                                  className="rounded-lg bg-[#E94F37] px-3 py-1.5 text-xs font-bold text-white hover:brightness-95 transition cursor-pointer disabled:opacity-40"
                                 >
                                   Teach AI
                                 </button>
@@ -2138,19 +1855,19 @@ export default function VantiqDashboardPage() {
                       </div>
 
                       <div className="space-y-2">
-                        <div className="text-xs font-semibold text-[#8b949e]">
+                        <div className="text-xs font-semibold text-[#65736c]">
                           Learned FAQs (Auto-answered by AI)
                         </div>
                         <div className="space-y-2 max-h-[200px] overflow-y-auto pr-1">
                           {(state?.learnedFaqs ?? []).map((faq) => (
                             <div
                               key={faq.id}
-                              className="rounded-lg border border-[#29303a] bg-[#0f1218] p-2.5 text-xs space-y-1"
+                              className="rounded-lg border border-[#e2e6e4] bg-[#ffffff] p-2.5 text-xs space-y-1"
                             >
-                              <div className="font-bold text-[#83dce4]">
+                              <div className="font-bold text-[#bd422d]">
                                 {faq.question}
                               </div>
-                              <div className="text-white/90">{faq.answer}</div>
+                              <div className="text-slate-800/90">{faq.answer}</div>
                             </div>
                           ))}
                         </div>
@@ -2166,19 +1883,19 @@ export default function VantiqDashboardPage() {
                     <div className="desk-glass rounded-xl border p-4 flex flex-col gap-3">
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
-                          <AlertTriangle className="h-4 w-4 text-[#ef4444]" />
-                          <h2 className="text-sm font-bold uppercase tracking-wide text-white">
+                          <AlertTriangle className="h-4 w-4 text-[#ad463e]" />
+                          <h2 className="text-sm font-bold uppercase tracking-wide text-slate-800">
                             Critical Safety &amp; Ops Alerts
                           </h2>
                         </div>
-                        <span className="text-[11px] text-[#8b949e]">
+                        <span className="text-[11px] text-[#65736c]">
                           Under-age / Medical / Discount / Refund
                         </span>
                       </div>
 
                       <div className="space-y-2.5 max-h-[320px] overflow-y-auto pr-1">
                         {(state?.ownerAlerts ?? []).length === 0 ? (
-                          <div className="rounded-lg border border-dashed border-[#29303a] bg-[#0f1218] p-5 text-center text-xs text-[#8b949e]">
+                          <div className="rounded-lg border border-dashed border-[#e2e6e4] bg-[#ffffff] p-5 text-center text-xs text-[#65736c]">
                             No open critical alerts. Medical, pregnancy,
                             under-age, or &gt;10 group discount requests trigger
                             a Red Alert here.
@@ -2189,41 +1906,41 @@ export default function VantiqDashboardPage() {
                               key={alert.id}
                               className={`rounded-xl border p-3.5 space-y-2 ${
                                 alert.status === "open"
-                                  ? "border-[#ef4444] bg-[#ef4444]/10"
-                                  : "border-[#29303a] bg-[#0f1218] opacity-75"
+                                  ? "border-[#ad463e] bg-[#ad463e]/10"
+                                  : "border-[#e2e6e4] bg-[#ffffff] opacity-75"
                               }`}
                             >
                               <div className="flex flex-wrap items-center justify-between gap-2">
                                 <div className="flex items-center gap-2">
-                                  <span className="rounded bg-[#ef4444] px-1.5 py-0.5 text-[10px] font-black text-white">
-                                    RED CRITICAL ALERT
+                                  <span className="rounded bg-[#ad463e] px-1.5 py-0.5 text-[10px] font-black text-white">
+                                    Needs attention
                                   </span>
                                   {channelBadge(alert.channel)}
-                                  <span className="text-xs font-bold text-white">
+                                  <span className="text-xs font-bold text-slate-800">
                                     {alert.customerName}
                                   </span>
                                 </div>
-                                <span className="text-[10px] font-mono text-[#8b949e]">
+                                <span className="text-[10px] font-mono text-[#65736c]">
                                   {alert.timestamp}
                                 </span>
                               </div>
 
-                              <div className="text-[11px] font-semibold text-white/80">
+                              <div className="text-[11px] font-semibold text-slate-800/80">
                                 Assigned to:{" "}
-                                <span className="text-[#83dce4]">
+                                <span className="text-[#bd422d]">
                                   {alert.assignedTo || "Owner / Receptionist"}
                                 </span>
                               </div>
 
-                              <p className="text-xs text-white/95">
+                              <p className="text-xs text-slate-800/95">
                                 &ldquo;{alert.messageExcerpt}&rdquo;
                               </p>
-                              <p className="text-[11px] text-[#ef4444] font-medium">
+                              <p className="text-[11px] text-[#ad463e] font-medium">
                                 {alert.reason}
                               </p>
 
                               <div className="flex items-center justify-between gap-2 pt-1">
-                                <span className="text-[10px] font-mono text-[#8b949e]">
+                                <span className="text-[10px] font-mono text-[#65736c]">
                                   {alert.phone}
                                 </span>
                                 {alert.status === "open" ? (
@@ -2236,9 +1953,9 @@ export default function VantiqDashboardPage() {
                                           resolution: "called",
                                         })
                                       }
-                                      className="inline-flex items-center gap-1 rounded-lg border border-[#ef4444]/60 bg-[#0f1218] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#ef4444]/20 transition cursor-pointer"
+                                      className="inline-flex items-center gap-1 rounded-lg border border-[#ad463e]/60 bg-[#ffffff] px-2.5 py-1 text-[11px] font-semibold text-slate-800 hover:bg-[#ad463e]/20 transition cursor-pointer"
                                     >
-                                      <PhoneCall className="h-3 w-3 text-[#ef4444]" />
+                                      <PhoneCall className="h-3 w-3 text-[#ad463e]" />
                                       Call Customer
                                     </button>
                                     <button
@@ -2252,14 +1969,14 @@ export default function VantiqDashboardPage() {
                                           },
                                         )
                                       }
-                                      className="inline-flex items-center gap-1 rounded-lg bg-[#83dce4] px-2.5 py-1 text-[11px] font-bold text-black hover:brightness-95 transition cursor-pointer"
+                                      className="inline-flex items-center gap-1 rounded-lg bg-[#E94F37] px-2.5 py-1 text-[11px] font-bold text-white hover:brightness-95 transition cursor-pointer"
                                     >
                                       <CheckCircle2 className="h-3 w-3" />
                                       Approve
                                     </button>
                                   </div>
                                 ) : (
-                                  <span className="text-[11px] font-bold text-[#83dce4] uppercase">
+                                  <span className="text-[11px] font-bold text-[#bd422d] uppercase">
                                     {alert.status}
                                   </span>
                                 )}
@@ -2272,10 +1989,10 @@ export default function VantiqDashboardPage() {
 
                     <div className="desk-glass rounded-xl border p-4 flex flex-col gap-3">
                       <div className="flex items-center justify-between gap-2">
-                        <h2 className="text-sm font-bold uppercase tracking-wide text-white">
+                        <h2 className="text-sm font-bold uppercase tracking-wide text-slate-800">
                           8 PM Promise Ledger
                         </h2>
-                        <span className="text-[11px] text-[#8b949e]">
+                        <span className="text-[11px] text-[#65736c]">
                           Every AI, Owner &amp; Ops commitment
                           {(state?.ghostedLeads?.length ?? 0) > 0
                             ? ` · ${state?.ghostedLeads.length} Ghosted`
@@ -2287,21 +2004,21 @@ export default function VantiqDashboardPage() {
                         {(state?.promiseLedger ?? []).map((entry) => (
                           <div
                             key={entry.id}
-                            className="rounded-xl border border-[#29303a] bg-[#0f1218] p-3 space-y-1.5"
+                            className="rounded-xl border border-[#e2e6e4] bg-[#ffffff] p-3 space-y-1.5"
                           >
                             <div className="flex items-center justify-between gap-2">
                               <div className="flex items-center gap-2 min-w-0">
-                                <span className="text-xs font-bold text-white truncate">
+                                <span className="text-xs font-bold text-slate-800 truncate">
                                   {entry.customerName}
                                 </span>
                                 {channelBadge(entry.channel)}
                               </div>
-                              <span className="text-[10px] font-mono text-[#8b949e] shrink-0">
+                              <span className="text-[10px] font-mono text-[#65736c] shrink-0">
                                 {entry.timestamp}
                               </span>
                             </div>
 
-                            <p className="text-xs text-white/90 leading-snug">
+                            <p className="text-xs text-slate-800/90 leading-snug">
                               {entry.promiseSummary}
                             </p>
 
@@ -2310,10 +2027,10 @@ export default function VantiqDashboardPage() {
                                 className={`text-[10px] font-bold uppercase ${
                                   entry.status === "confirmed" ||
                                   entry.status === "approved"
-                                    ? "text-[#83dce4]"
+                                    ? "text-[#17634f]"
                                     : entry.status === "pending_owner_approval"
-                                      ? "text-[#ef4444]"
-                                      : "text-amber-300"
+                                      ? "text-[#ad463e]"
+                                      : "text-amber-800"
                                 }`}
                               >
                                 {entry.status.replace(/_/g, " ")}
@@ -2327,7 +2044,7 @@ export default function VantiqDashboardPage() {
                                       ledgerId: entry.id,
                                     })
                                   }
-                                  className="inline-flex items-center gap-1 rounded-lg bg-[#83dce4] px-2.5 py-1 text-[10px] font-bold text-black hover:brightness-95 transition cursor-pointer"
+                                  className="inline-flex items-center gap-1 rounded-lg bg-[#E94F37] px-2.5 py-1 text-[10px] font-bold text-white hover:brightness-95 transition cursor-pointer"
                                 >
                                   <CheckCircle2 className="h-3 w-3" />
                                   Approve Shift
@@ -2342,67 +2059,58 @@ export default function VantiqDashboardPage() {
                 </>
               )}
             </section>{" "}
-          </div>
+          </div></>
         )}
-        <footer className="workspace-footer">
-          <span>
-            <ShieldCheck size={13} /> VantiQ TrustLock
-          </span>
-          <span className="footer-divider" /> <span>Guardrail engine</span>
-        </footer>
-      </main>
-      {toast && (
-        <div className="toast" role="status">
-          {toast}
-        </div>
-      )}
-      {chatOpen && (
-        <aside className="chat-card" role="dialog" aria-label="TrustLock agent">
-          <header className="chat-header">
-            <span className="mini-orb">
-              <Sparkles size={16} />
-            </span>
-            <div>
-              <h2>TrustLock agent</h2>
-              <span>
-                {activeChannel} · {customerName}
-              </span>
-            </div>
-            <button
-              className="plain-icon"
-              aria-label="Conversation settings"
-              aria-expanded={demoOpen}
-              onClick={() => setDemoOpen(!demoOpen)}
-            >
-              <Settings2 size={16} />
-            </button>
-            <button
-              className="plain-icon"
-              aria-label="Close chat"
-              onClick={closeChat}
-            >
-              <X size={17} />
-            </button>
+      {panel === "Customer View" && (
+        <section>
+          <header className="shop-header">
+            <img className="wordmark" src="/bucketlistt/wordmark.webp" alt="bucketlistt"/>
+            <label className="store-search"><Search size={17}/><input type="search" aria-label="Search adventures" placeholder="Search your next adventure..." value={search} onChange={e => setSearch(e.target.value)}/></label>
+            <button className="booking-desk" onClick={openAssistant}><Headphones size={16}/> BOOKING DESK</button>
           </header>
+          <nav className="category-strip" aria-label="Filter by activity">{categories.map((label,i) =>
+            <button key={label} aria-pressed={category===label} onClick={()=>setCategory(category === label ? "" : label)}>
+              {rafting ? <img src={`/bucketlistt/category-${i}.webp`} alt=""/> : <CircleDot size={22}/>}
+              {label}
+            </button>
+          )}</nav>
+          <div className="shop-layout">
+          <div className="catalog">
+            <section className={`destination-hero ${rafting ? "" : "court-hero"}`}>
+              <div className="hero-copy"><span><MapPin size={14}/>{rafting ? "UTTARAKHAND" : "MAHARASHTRA"}, INDIA</span>
+              <h1>{rafting ? "Adventure awaits in" : "Book a court in"}<br/><em>{city}.</em></h1></div>
+            </section>
+            <div className="catalog-title"><h2>Bestsellers in {city}</h2><span>{catalogue.length} {catalogue.length === 1 ? "experience" : "experiences"}</span></div>
+            <div className="product-grid">{catalogue.map(activity => {
+              if (!activity) return null;
+              const photo = {rafting:"rafting", bungee:"bungee", combo:"camp", court_hourly:""}[activity.id];
+              const discount = Math.round(100 * (1 - activity.price / activity.walkInPrice));
+              return <article className="product" key={activity.id}>
+                <div className={`product-photo ${photo ? "" : "court-surface"}`}>{photo && <img src={`/bucketlistt/${photo}.webp`} alt={activity.name}/>}</div>
+                <div className="product-body"><span className="product-place"><MapPin size={12}/>{city}</span><h3>{activity.name}</h3>
+                  <div className="price">₹{activity.price.toLocaleString("en-IN")} <small>{rafting ? "/ person" : "/ hour"}</small>
+                  <span className="saving">{discount > 0 ? discount + "% off" : Math.round(100 * (1 - 200 / activity.price)) + "% due later"}</span></div>
+                  <p>Pay only ₹200 token to book</p><button disabled={agentBusy || isHumanTakeoverActive} onClick={() => {
+                    chooseOption("activity", activity.id, activity.name); openAssistant();
+                  }}>Book Instant <ArrowRight size={14}/></button>
+                </div></article>;
+            })}</div>
+            {!catalogue.length && <div className="empty-results">{state ? <><p>No matching experiences in {city}.</p><button onClick={()=>{setCategory("");setSearch("");}}>Show all experiences</button></> : <p>Loading experiences…</p>}</div>}
+          </div>
+          <aside id="booking-assistant" className="assistant-widget" data-open={isChatOpen}
+            aria-label="TrustLock booking assistant" aria-hidden={!isChatOpen} inert={!isChatOpen}
+            onKeyDown={e => { if (e.key === "Escape") minimizeAssistant(); }}>
+          <header className="widget-head"><span className="assistant-mark"><Headphones size={22}/></span><div><h2>VantiQ TrustLock</h2><p>AI Booking Agent</p></div>
+            <button className="settings-btn" aria-label="Conversation settings" aria-expanded={demoOpen} onClick={()=>setDemoOpen(!demoOpen)}><EllipsisVertical size={17}/></button>
+            <button aria-label="Close booking assistant" onClick={minimizeAssistant}><X size={16}/></button>
+          </header>
+          <nav className="channels" aria-label="Booking channel">{CHANNEL_OPTIONS.filter(c => c.id !== "Ad Click").map(c => {
+            const Icon = c.id === "Desk" ? Globe : c.id === "WhatsApp" ? MessageCircle : c.id === "Instagram" ? Camera : PhoneCall;
+            return <button key={c.id} aria-pressed={activeChannel===c.id} onClick={()=>setActiveChannel(c.id)}><Icon size={12}/>{c.label}</button>;
+          })}</nav>
+          {isHumanTakeoverActive && <div className="safety-banner" role="status"><ShieldAlert size={15}/> {safetyEscalation ? "Safety Escalation · Human Manager Notified" : "Human handoff · Manager notified"}</div>}
           {demoOpen && (
             <div className="chat-settings">
-              <label>
-                Guest name
-                <input
-                  value={customerName}
-                  onChange={(e) => setCustomerName(e.target.value)}
-                />
-              </label>
-              <label>
-                Phone / test ID
-                <input
-                  value={customerPhone}
-                  onChange={(e) => {
-                    activeContact.current = e.target.value;
-                    setCustomerPhone(e.target.value);
-                  }}
-                />
-              </label>
               <label>
                 Channel
                 <select
@@ -2453,18 +2161,47 @@ export default function VantiqDashboardPage() {
           >
             {messages.map((msg) => (
               <div className={`message ${msg.sender}`} key={msg.id}>
-                <small>
-                  {msg.sender === "user"
-                    ? msg.channelLabel
-                    : msg.sender === "owner"
-                      ? "Operator"
-                      : "Trip Captain"}{" "}
-                  · {msg.timestamp}
-                </small>
+                {msg.sender !== "user" && <b>{msg.sender === "owner" ? "Operator" : "Trip Captain"}</b>}
                 <p>{msg.text}</p>
                 {msg.softHold && splitCard(msg.softHold, msg.id)}
+                {msg.timestamp && <small>{msg.timestamp}</small>}
               </div>
             ))}
+            {!agentBusy && !isHumanTakeoverActive && messages.at(-1)?.sender === "ai" &&
+              (reviewing || messages.length === 1 || ["inquiry","greeting"].includes(messages.at(-1)?.outcome ?? "")) && (
+              !booking.activity ? <div className="choices">
+                {[...activities].map(([id,label]) => <button className="action-btn" key={id} onClick={() => chooseOption("activity", id, label)}>{id === "rafting" ? <Waves size={14}/> : id === "bungee" ? <Cable size={14}/> : id === "combo" ? <Tent size={14}/> : <CircleDot size={14}/>} {label}<ArrowRight size={12}/></button>)}
+              </div> : !selectedSlot ? <div className="choices times">
+                {slots.slice(slotPage, slotPage + 3).map(s => <button key={s.slot} className="action-btn" disabled={s.status !== "open"} onClick={() => chooseOption("slot", s.slot, s.slot)}>{s.slot}</button>)}
+                {slots.length > 3 && <button className="text-link" onClick={() => setSlotPage(slotPage ? 0 : 3)}>More times</button>}
+              </div> : reviewing && <form className="glass booking-card w-full max-w-md p-4" onSubmit={e => {
+                e.preventDefault();
+                if (!ready) return;
+                const safety = isGroup ? `youngest age: ${booking.youngest}, weight range: ${booking.lightest}–${booking.heaviest} kg`
+                  : `age: ${booking.age}${booking.weight ? `, weight: ${booking.weight} kg` : ""}`;
+                void sendMessage(`Confirm 15-minute hold: ${booking.activity} at ${selectedSlot} for ${booking.party} people. ${safety}.`, undefined, true);
+              }}>
+                <h3 className="font-semibold">Booking confirmation</h3>
+                <p className="mb-3 text-xs text-[#63716a]">{[booking.name,activities.get(booking.activity),selectedSlot,booking.party && `${booking.party} guests`].filter(Boolean).join(" · ")}</p>
+                {isGroup && booking.youngest && booking.lightest && booking.heaviest &&
+                  <p className="mb-2 text-xs text-[#63716a]">Youngest age {booking.youngest} · Weight range {booking.lightest}–{booking.heaviest} kg</p>}
+                <fieldset className="booking-fields empty:hidden">
+                  {requiredFields.filter(key => !autoFields[key] || !booking[key] || (key === "phone" && !validPhone) ||
+                    (key === "heaviest" && Number(booking.heaviest) < Number(booking.lightest))).map(key =>
+                    <label key={key}>{fieldLabels[key]}
+                      <input required type={key === "phone" ? "tel" : "number"}
+                        min={key === "youngest" || key === "age" ? 0 : key === "heaviest" ? Number(booking.lightest) || 1 : 1}
+                        step={["lightest","heaviest","weight"].includes(key) ? "any" : 1}
+                        value={booking[key]} onChange={e => {
+                          const value = e.target.value;
+                          setBooking(prev => ({...prev, [key]: value}));
+                          setAutoFields(prev => ({...prev,[key]: false}));
+                        }}/>
+                    </label>)}
+                </fieldset>
+                <button disabled={!ready} className="action-btn"><LockKeyhole size={14}/>Confirm &amp; Lock 15-Min Hold</button>
+              </form>
+            )}
             {sending && (
               <div className="typing">
                 {isMedicalSending
@@ -2481,36 +2218,15 @@ export default function VantiqDashboardPage() {
               <button
                 className="text-link"
                 onClick={() => {
-                  go("Telemetry");
-                  closeChat();
+                  go("Operator / Owner View");
+                  setDeskView("Handoffs");
                 }}
               >
-                Human takeover · Open desk <ArrowRight size={12} />
+                {liveConnections.some(h => h.customerId === activeCustomerId) ? "Owner Connected (Live)" : "Human takeover"} · Open desk <ArrowRight size={12} />
               </button>
             )}
           </div>
           <div className="chat-controls">
-            <div className="data-label">TEST SCENARIOS</div>
-            <div className="judge-chips">
-              {judgeChips.map((chip) => (
-                <button
-                  key={chip.label}
-                  disabled={agentBusy || (!rafting && chip.river)}
-                  title={
-                    !rafting && chip.river
-                      ? "Available at Shanti Adventures"
-                      : undefined
-                  }
-                  onClick={() => {
-                    if (chip.message)
-                      void sendMessage(chip.message, chip.guest);
-                    else void testWeather();
-                  }}
-                >
-                  {chip.label}
-                </button>
-              ))}
-            </div>
             <form
               className="composer"
               onSubmit={(e) => {
@@ -2519,8 +2235,9 @@ export default function VantiqDashboardPage() {
               }}
             >
               <input
+                disabled={safetyReviewActive}
                 aria-label="Message to TrustLock"
-                placeholder="Message TrustLock…"
+                placeholder="Type a message…"
                 ref={composer}
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
@@ -2528,33 +2245,38 @@ export default function VantiqDashboardPage() {
               <button
                 type="submit"
                 aria-label="Send message"
-                disabled={!input.trim() || agentBusy}
+                disabled={!input.trim() || agentBusy || safetyReviewActive}
               >
-                <ArrowUp size={17} />
+                <Send size={17} />
               </button>
             </form>
           </div>
-        </aside>
-      )}
-      <div className="launcher-wrap">
-        {!chatOpen && (
-          <button className="launcher-label" onClick={() => setChatOpen(true)}>
-            Test TrustLock Agent <ChevronRight size={12} />
+            <section className="prompts"><h2><FlaskConical size={14}/> Quick Test Prompts</h2>
+            <div className="judge-chips">
+              {judgeChips.map((chip, index) => (
+                <button key={chip.label} disabled={agentBusy} onClick={async () => {
+                  const outcome = await sendMessage(chip.message, chip.label);
+                  if (chip.label === "Group 6 → 9 Spillover" && (outcome === "booked" || outcome === "updated")) {
+                    await sendMessage("Actually make it 9 people. Youngest age: 24, weight range: 55–82 kg.", chip.label, false, true);
+                  }
+                }}>{[<Waves key="raft" size={14}/>,<ShieldCheck key="safe" size={14}/>,<Users key="group" size={14}/>,<HeartPulse key="heart" size={14}/>][index]}{chip.label}</button>
+              ))}
+            </div>
+            </section></aside>
+          <button ref={launcherRef} className="assistant-launcher" aria-controls="booking-assistant"
+            aria-expanded={isChatOpen} onClick={isChatOpen ? minimizeAssistant : openAssistant}>
+            {isChatOpen ? <X size={20}/> : <Headphones size={20}/>}
+            {isChatOpen ? "Minimize chat" : "Book with AI"}
+            {!isChatOpen && connected && <span className="launcher-dot" aria-hidden="true"/>}
           </button>
-        )}
-        <button
-          ref={launcher}
-          className="launcher"
-          aria-label={
-            chatOpen ? "Minimize TrustLock agent" : "Open TrustLock agent"
-          }
-          aria-expanded={chatOpen}
-          onClick={() => (chatOpen ? closeChat() : setChatOpen(true))}
-        >
-          <span />
-          {chatOpen ? <X size={20} /> : <AudioLines size={21} />}
-        </button>
-      </div>
+          </div></section>
+      )}
+      </main>
+      {toast && (
+        <div className="toast" role="status">
+          {toast}
+        </div>
+      )}
     </div>
   );
 }
