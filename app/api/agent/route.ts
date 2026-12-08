@@ -1,6 +1,10 @@
+import { upcomingBrief } from "@/lib/upcomingBrief";
+import { sendCallPayment, sendWhatsAppTemplate } from "@/lib/callPayment";
 import { NextResponse } from "next/server";
 import { GoogleGenAI, Type } from "@google/genai";
 import {
+  escalate_to_human,
+  joinWaitlist, confirmWaitlist, releaseReservation,
   type ActivityConfig,
   approveOwnerItem,
   type AgentDecision,
@@ -10,7 +14,7 @@ import {
   getOperatorConfig,
   getState,
   handBackToAI,
-  hold_slot,
+  lockSlotAtomically,
   logDeskWalkIn,
   logPromiseEntry,
   markHandoffUnavailable,
@@ -141,6 +145,8 @@ function fallbackReply(
     .map((t) => t.text);
   const lastAiReply = prevAiReplies[prevAiReplies.length - 1] ?? "";
 
+  if (decision.status === "WAITLISTED" || decision.status === "DECLINED") return decision.reason;
+  if (decision.ruleFired === "CUSTOMER_CANCELLATION") return decision.reason;
   if (decision.outcome === "guide_held") return decision.reason;
   if (decision.outcome === "language_switch") {
     return decision.reason;
@@ -411,12 +417,33 @@ export async function POST(req: Request) {
       typeof body.operatorId === "string" ? body.operatorId : null
     );
 
+    if (["join_waitlist", "confirm_waitlist", "cancel_reservation", "simulate_release"].includes(action)) {
+      const phone = String(body.phone ?? "");
+      const id = String(body.id ?? "");
+      if (!id || (!phone && action !== "simulate_release"))
+        return NextResponse.json({ ok: false, message: "Reservation and customer details are required." }, { status: 400 });
+      const result = action === "join_waitlist" ? joinWaitlist(operatorId, phone, id)
+        : action === "confirm_waitlist" ? confirmWaitlist(operatorId, phone, id)
+        : releaseReservation(operatorId, id, action === "simulate_release" ? undefined : phone);
+      return NextResponse.json({ ...result, state: getState(operatorId) }, { status: result.ok ? 200 : 409 });
+    }
+    if (action === "send_owner_brief") {
+      const brief = upcomingBrief(getState(operatorId), Date.now());
+      if (!brief || brief.key !== body.slotKey) return NextResponse.json({ ok: false, message: "The next slot has changed. Review the updated brief." });
+      const owner = process.env["WHATSAPP_OWNER_" + operatorId.toUpperCase()];
+      const template = process.env.TWILIO_OWNER_BRIEF_CONTENT_SID;
+      if (!owner || !template) return NextResponse.json({ ok: true, message: "Demo preview · Owner WhatsApp brief prepared. Delivery is not configured." });
+      const manifest = brief.guests.map(g => `${g.name} · ${g.pax} pax · ${g.channel}${g.notes ? " · " + g.notes : ""}`).join(" | ");
+      const sent = await sendWhatsAppTemplate(owner, template, { 1: brief.title, 2: manifest, 3: String(brief.paid), 4: String(brief.collect) });
+      return NextResponse.json({ ok: sent, message: sent ? "Brief sent to owner WhatsApp." : "WhatsApp could not accept the brief." });
+    }
     if (action === "chat") {
       const message = typeof body.message === "string" ? body.message.trim() : "";
       const phone = typeof body.phone === "string" ? body.phone.trim() : "+91-98765-43210";
       const name = typeof body.name === "string" ? body.name.trim() : "Guest";
       const adContext = typeof body.adContext === "string" ? body.adContext.trim() : "";
-      const channel: PlatformChannel =
+      const voiceCall = body.channel === "call";
+      const channel: PlatformChannel = voiceCall ? "Call" :
         body.channel === "Instagram" ||
         body.channel === "Ad Click" ||
         body.channel === "Call" ||
@@ -501,14 +528,30 @@ export async function POST(req: Request) {
         usedFallback = true;
       }
 
-      const decision = processAgentDecision(extracted, {
+      const decision = await processAgentDecision(extracted, {
         phone,
         name,
         rawMessage: message,
+        voiceCall,
+        callId: typeof body.callId === "string" ? body.callId : undefined,
         channel,
         operatorId,
-      });
+      }, true);
 
+      if (voiceCall && decision.mode !== "human" && ["values_locked", "safety_refused"].includes(decision.outcome)) {
+        escalate_to_human({ phone, name, reason: decision.reason, messageExcerpt: message,
+          triggerKeywords: decision.matchedKeywords, channel, operatorId });
+        decision.mode = "human";
+      }
+      const held = voiceCall && !decision.reusedHold && decision.outcome === "held" ? decision.softHold : undefined;
+      const payment = held ? await sendCallPayment(held, phone, body.demo === true) : undefined;
+      if (held && payment) {
+        const status = payment.status === "sent" ? "Token sent to WhatsApp" : payment.status === "simulated" ? "Demo token link" : "WhatsApp unavailable";
+        const [hour, minute] = held.slot.split(":");
+        const time = (Number(hour) % 12 || 12) + ":" + minute + (Number(hour) < 12 ? " AM" : " PM");
+        logPromiseEntry({ phone, customerName: name, channel, status: "confirmed",
+          promiseSummary: `Held via Call · ${held.partySize} Pax · ${time} · ₹${held.tokenPerHead}/head · ${status}` }, operatorId);
+      }
       if (decision.outcome === "silent") {
         recordConversationTurn(phone, "user", message, operatorId);
         return NextResponse.json({
@@ -528,6 +571,7 @@ export async function POST(req: Request) {
       const updatedMem = postDecisionState.customerMemory[customerId];
       let rawReply: string;
       const bypassGeminiForDeterministic =
+        Boolean(decision.status) || voiceCall || decision.ruleFired === "CUSTOMER_CANCELLATION" ||
         decision.outcome === "guide_held" ||
         decision.outcome === "prompt_injection" ||
         decision.outcome === "values_locked" ||
@@ -594,6 +638,9 @@ export async function POST(req: Request) {
         mode: decision.mode,
         preferredLanguage: decision.preferredLanguage,
         reply: safeReply,
+        payment,
+        status: decision.status, position: decision.position,
+        waitlistOffer: decision.waitlistOffer,
         softHold: decision.softHold,
         decision,
         extracted,
@@ -616,7 +663,7 @@ export async function POST(req: Request) {
       const activity = typeof body.activity === "string" ? body.activity : null;
       const slot = typeof body.slot === "string" ? body.slot : null;
       const seats = Number(body.seats ?? 1);
-      const res = hold_slot(phone, name, activity, slot, seats, "WhatsApp", Date.now(), operatorId);
+      const res = await lockSlotAtomically({ phone, name, activity, slot, pax: seats, channel: "WhatsApp", operatorId });
       return NextResponse.json({ ...res, state: getState(operatorId) });
     }
 

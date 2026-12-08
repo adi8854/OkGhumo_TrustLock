@@ -1,5 +1,7 @@
 "use client";
 
+import { upcomingBrief } from "@/lib/upcomingBrief";
+import VoiceCallPanel from "@/components/VoiceCallPanel";
 import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -34,6 +36,8 @@ import type {
   OperatorId,
   PlatformChannel,
   RedTeamReport,
+  RushReport,
+  SlotState,
   SoftHoldInfo,
   VantiqState,
 } from "@/lib/rulesEngine";
@@ -247,6 +251,65 @@ function formatCountdown(
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
+function RushCard({ operatorId, slots, defaultSlot }: { operatorId: OperatorId; slots: SlotState[]; defaultSlot?: string }) {
+  const [selection, setSelection] = useState("");
+  const [report, setReport] = useState<RushReport | null>(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const open = slots.filter(slot => slot.status === "open");
+  const slot = open.find(s => s.key === selection) ?? open.find(s => s.key === defaultSlot) ?? open[0];
+  const pending = useRef<AbortController | null>(null);
+  useEffect(() => () => pending.current?.abort(), []);
+  function reset() {
+    pending.current?.abort();
+    pending.current = null;
+    setReport(null); setBusy(false); setError("");
+  }
+  async function run() {
+    if (!slot || pending.current) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    setSelection(slot.key); setBusy(true); setError(""); setReport(null);
+    try {
+      const res = await fetch("/api/stress-test", { method: "POST", signal: controller.signal,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({operatorId, slotTime: slot.slot, activity: slot.activityId, totalRequests: 500}) });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error ?? "Unable to run the simulation.");
+      if (!controller.signal.aborted) setReport(data);
+    } catch (err) {
+      if (!controller.signal.aborted) setError(err instanceof Error ? err.message : "Unable to run the simulation.");
+    } finally {
+      if (pending.current === controller) { pending.current = null; setBusy(false); }
+    }
+  }
+  const visible = report && report.slotTime === slot?.slot && report.activity === slot.activityId ? report : null;
+  return <section className="desk-glass rush-card">
+    <h2>Peak Rush Concurrency Proof</h2>
+    <p>500 one-seat requests against a copy of current slot availability.</p>
+    <div className="rush-controls">
+      <label>Slot<select value={slot?.key ?? ""} disabled={busy} onChange={e => { reset(); setSelection(e.target.value); }}>
+        {open.map(s => <option key={s.key} value={s.key}>{s.slot} · {s.activityName}</option>)}
+      </select></label>
+      <button className="rush-run" disabled={busy || !slot} onClick={run}>{busy ? "Processing rush…" : "Simulate 500-Request Rush"}</button>
+      <button className="text-link" onClick={reset} disabled={!busy && !report && !error}>Reset Slot</button>
+    </div>
+    {error && <p role="alert">{error}</p>}
+    {visible && <div role="status">
+      <dl className="rush-results">
+        <div><dt>Booked</dt><dd>{visible.seatsLocked} seats</dd></div>
+        <div><dt>Auto-Waitlisted</dt><dd>{visible.autoWaitlisted} requests</dd></div>
+        <div><dt>Double Bookings</dt><dd>{visible.doubleBookings}</dd></div>
+        <div><dt>Operator Clicks</dt><dd>{visible.operatorClicksRequired}</dd></div>
+      </dl>
+      <p>Processed in <b>{visible.durationMs} ms</b> across Web ({visible.channelBreakdown.web}), WhatsApp ({visible.channelBreakdown.whatsapp}),
+        Instagram ({visible.channelBreakdown.instagram}) &amp; Calls ({visible.channelBreakdown.call}).</p>
+      <details><summary>Sample booking log</summary><ul>{visible.sampleLog.map(row =>
+        <li key={row.name}>{row.name} · {row.channel} · {row.status === "LOCKED" ? "Locked" : "Waitlisted #" + row.position}</li>)}</ul></details>
+    </div>}
+  </section>;
+}
+
 export default function VantiqDashboardPage() {
   const [operatorId, setOperatorId] = useState<OperatorId>("shanti_rishikesh");
   const [activeChannel, setActiveChannel] =
@@ -326,6 +389,8 @@ export default function VantiqDashboardPage() {
   const [unreadTab2Count, setUnreadTab2Count] = useState(0);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [previewBrief, setPreviewBrief] = useState(false);
+  const [releaseId, setReleaseId] = useState("");
   const [nowMs, setNowMs] = useState<number>(0);
 
   // Live 2-Way Owner Handoff + FAQ + RedTeam states
@@ -377,6 +442,10 @@ export default function VantiqDashboardPage() {
   ) => {
     if (activeOperator.current !== nextState.operatorId) return;
     stateVersion.current++;
+    const queuedPhone = activeContact.current;
+    if (nextState.waitlist.some(e => e.customerId === normalizeIdClient(queuedPhone) && (e.status === "waiting" || e.status === "notified"))) {
+      try { sessionStorage.setItem("trustlock-waitlist-" + nextState.operatorId, queuedPhone); } catch { /* In-memory contact stays active. */ }
+    }
     setConnected(true);
     const newAlerts = nextState.ownerAlerts.filter(
       (a) => a.status === "open" && !prevAlertIdsRef.current.has(a.id),
@@ -437,6 +506,15 @@ export default function VantiqDashboardPage() {
         const data: VantiqState = await res.json();
         if (!active || version !== stateVersion.current) return;
         if (initializedOperator.current !== operatorId) {
+          try {
+            const phone = sessionStorage.getItem("trustlock-waitlist-" + operatorId);
+            const member = phone && data.waitlist.find(e => e.customerId === normalizeIdClient(phone) && e.status !== "expired");
+            if (phone && member && activeContact.current === DEFAULT_PHONE) {
+              activeContact.current = phone;
+              setCustomerPhone(phone);
+              setCustomerName(member.customerName);
+            }
+          } catch { /* Session storage is optional. */ }
           resolvedHandoffIdsRef.current = new Set(
             data.handoffRequests
               .filter((h) => h.status !== "waiting")
@@ -513,6 +591,8 @@ export default function VantiqDashboardPage() {
     setConnected(false);
     clearCard();
     setOperatorId(nextOp);
+    setReleaseId("");
+    setPreviewBrief(false);
     setSearch("");
     setCategory("");
     setCustomerName(DEFAULT_NAME);
@@ -656,7 +736,7 @@ export default function VantiqDashboardPage() {
         if (["BOOKING_REVIEW", "GROUP_DETAILS"].includes(data.decision?.ruleFired ?? "") ||
             (intent?.slot && (intent.activity || booking.activity))) setReviewing(true);
       }
-      if (data.softHold || data.silent || ["safety_refused", "critical_escalated", "human_handoff", "values_locked"].includes(data.decision?.outcome ?? "")) setReviewing(false);
+      if (data.decision?.status === "WAITLISTED" || data.softHold || data.silent || ["safety_refused", "critical_escalated", "human_handoff", "values_locked"].includes(data.decision?.outcome ?? "")) setReviewing(false);
       if (data.decision) {
         const d = data.decision;
         if (d.outcome === "safety_refused" && d.mode !== "human") updateReview(d.customerId, d.reason);
@@ -780,6 +860,13 @@ export default function VantiqDashboardPage() {
         return;
       }
       if (data.message) showToast(data.message);
+      if (payload.action === "join_waitlist" || payload.action === "reset") {
+        try {
+          const key = "trustlock-waitlist-" + operatorId;
+          if (payload.action === "reset") sessionStorage.removeItem(key);
+          else sessionStorage.setItem(key, String(payload.phone));
+        } catch { /* The current tab keeps its active contact in memory. */ }
+      }
       if (payload.action === "hand_back_ai") updateReview(String(payload.customerId));
       if (payload.action === "hand_back_ai" && data.message)
         addTrace({
@@ -883,6 +970,14 @@ export default function VantiqDashboardPage() {
   const cleanPhone = customerPhone.trim() || DEFAULT_PHONE;
   const activeCustomerId = normalizeIdClient(cleanPhone);
   const activeMemory = state?.customerMemory[activeCustomerId];
+  const offer = activeMemory?.waitlistOffer;
+  const entries = (state?.waitlist ?? []).filter(e => e.customerId === activeCustomerId);
+  const waitlistRevision = entries.map(e => e.id + e.status).join("/") + (offer?.id ?? "");
+  useEffect(() => {
+    const thread = chatEndRef.current;
+    if (thread && waitlistRevision) thread.scrollTop = thread.scrollHeight;
+  }, [waitlistRevision, panel, isChatOpen]);
+  const brief = state && nowMs ? upcomingBrief(state, nowMs) : null;
   const safetyReviewActive = Boolean(safetyReviews[activeCustomerId]);
   const isHumanTakeoverActive = activeMemory?.mode === "human" || safetyReviewActive;
   const safetyEscalation = safetyReviewActive || state?.ownerAlerts.some(a => a.customerId === activeCustomerId);
@@ -932,7 +1027,7 @@ export default function VantiqDashboardPage() {
       id: "trace-" + i, time: t.time, label: t.title, detail: t.reason
     })),
     ...(state?.promiseLedger ?? []).filter(e => e.status === "confirmed" || e.status === "approved").map(e => ({
-      id: e.id, time: e.timestamp, label: "8 PM Promise Ledger", detail: e.promiseSummary
+      id: e.id, time: e.timestamp, label: e.channel === "Call" ? "Phone Call · Zero-Touch" : "8 PM Promise Ledger", detail: e.promiseSummary
     })),
   ].sort((a, b) => timeOfDay(b.time) - timeOfDay(a.time));
   const agentBusy = sending || busyAction !== null;
@@ -943,6 +1038,44 @@ export default function VantiqDashboardPage() {
       setDeskView("Inventory");
     }
   };
+  const reservations = [
+    ...(state?.holds ?? []).map(h => ({ id: h.id, name: h.customerName, activity: h.activityId, slot: h.slot, seats: h.seats, kind: "hold", customerId: h.customerId })),
+    ...(state?.bookings ?? []).filter(b => b.status === "confirmed").map(b => ({ id: b.id, name: b.name, activity: b.activityId, slot: b.slot, seats: b.groupSize, kind: "booking", customerId: b.customerId })),
+  ];
+  const waiting = state?.waitlist.find(e => e.status === "waiting" && reservations.some(r => r.activity === e.activity && r.slot === e.slotTime));
+  const releaseTarget = reservations.find(r => r.id === releaseId) ??
+    reservations.find(r => waiting && r.activity === waiting.activity && r.slot === waiting.slotTime) ?? reservations[0];
+  const ownReservations = reservations.filter(r => r.customerId === activeCustomerId);
+  const queue = state?.waitlist ?? [];
+  const queuePosition = (activity: string, slot: string, id?: string) => {
+    const line = queue.filter(e => e.activity === activity && e.slotTime === slot && e.status === "waiting");
+    const index = line.findIndex(e => e.id === id);
+    return index < 0 ? line.length + 1 : index + 1;
+  };
+  const queueControls = <>
+    {offer && !isHumanTakeoverActive && !entries.some(e => e.activity === offer.activity && e.slotTime === offer.slotTime && ["waiting", "notified"].includes(e.status)) &&
+      <div className="message ai"><p>{state?.activities[offer.activity]?.name} · {offer.slotTime} · {offer.pax} pax</p>
+        <button className="action-btn" disabled={agentBusy} onClick={() => runDashboardAction("waitlist", { action: "join_waitlist", phone: cleanPhone, id: offer.id })}>
+          Join Priority Waitlist (Position #{queuePosition(offer.activity, offer.slotTime)})</button></div>}
+    {entries.map(e => {
+      const hold = state?.holds.find(h => h.id === e.holdId);
+      const booking = state?.bookings.find(b => b.id === e.bookingId && b.status === "confirmed");
+      const tokenDue = Math.max(0, 200 * e.pax - (booking?.tokenPaid ?? 0));
+      return <div className="message ai priority-message" key={e.id}>
+        <small>{state?.activities[e.activity]?.name} · {e.slotTime} · {e.pax} pax</small>
+        {e.status === "waiting" ? <p>You're #{queuePosition(e.activity, e.slotTime, e.id)} on the Priority Waitlist · We'll ping you the second a seat opens</p>
+        : e.status === "notified" && hold ? <><p>{e.notification}</p><small>Priority hold · {formatCountdown(hold.expiresAtMs, nowMs) ?? "Expired"}</small>
+          <button className="action-btn" disabled={agentBusy || isHumanTakeoverActive || hold.expiresAtMs <= nowMs}
+            onClick={() => runDashboardAction("priority", { action: "confirm_waitlist", phone: cleanPhone, id: e.id })}>Confirm &amp; Lock Slot</button></>
+        : e.status === "confirmed" && booking ? <><p>Priority slot confirmed.</p>
+          {tokenDue > 0 && <a className="text-link" href={"upi://pay?" + new URLSearchParams({pa:"okghumo@upi", am:String(tokenDue), cu:"INR", tn:booking.id})}>Pay ₹{tokenDue} token via UPI</a>}</>
+        : <p>{e.status === "confirmed" ? "Booking closed." : "Priority hold expired."}</p>}
+      </div>;
+    })}
+    {ownReservations.map(r => <button key={r.id} className="text-link" disabled={agentBusy}
+      onClick={() => runDashboardAction("cancel", {action:"cancel_reservation", phone:cleanPhone, id:r.id})}>
+      Cancel {r.slot} {r.activity} {r.kind} · {r.seats} pax</button>)}
+  </>;
   const judgeChips = rafting ? [
     { label: "Book Rafting (4 pax)", message: "Book 9 AM rafting for 4 people. My name is Mira, my phone is 9876500101 and I am 28 years old." },
     { label: "14yo Bungee (Safety)", message: "Can my 14yo do bungee?" },
@@ -1077,6 +1210,18 @@ export default function VantiqDashboardPage() {
             </div>
             <section className={deskView === "Inventory" ? "overview-grid" : "detail-grid"}>
               {deskView === "Inventory" && <aside className="feed">
+                <section className="operator-brief">
+                  <h2>Up Next · 5-Min Pre-Booking Brief</h2>
+                  <button className="text-link" aria-pressed={previewBrief} onClick={() => setPreviewBrief(!previewBrief)}>Preview Next Slot Brief</button>
+                  {brief && (previewBrief || brief.due) ? <>
+                    <strong>{brief.title}</strong>
+                    <ul aria-label="Guest manifest">{brief.guests.map(g => <li key={g.id}><b>{g.name}</b> · {g.pax} pax {channelBadge(g.channel)}
+                      {g.notes && <small>{g.notes}</small>}</li>)}</ul>
+                    <div className="brief-money"><span>Token Paid <b>₹{brief.paid.toLocaleString("en-IN")}</b></span>
+                      <span>Collect at Desk <b>₹{brief.collect.toLocaleString("en-IN")}</b></span></div>
+                    <button className="action-btn" disabled={agentBusy} onClick={() => runDashboardAction("brief", {action:"send_owner_brief", slotKey:brief.key})}>Send Brief to Owner WhatsApp</button>
+                  </> : <p>{brief ? "Your manifest appears five minutes before the next booked slot." : "No upcoming bookings."}</p>}
+                </section>
                 <h2>Live activity &amp; escalations</h2>
                 <h3 className="attention">Needs Attention</h3>
                 {!(state?.ownerAlerts.some(a=>a.status==="open") || waitingHandoffs.length || humanLockedCustomers.length || pendingPromises.length) && <p>No items need attention.</p>}
@@ -1085,7 +1230,7 @@ export default function VantiqDashboardPage() {
                 {waitingHandoffs.map(h=><article key={h.id}><strong>{h.customerName}</strong><p>{h.customerMessage}</p><button onClick={()=>runDashboardAction("pickup",{action:"handoff_reply",handoffId:h.id,reply:"Owner Connected (Live)"})}>Pick Up</button></article>)}
                 {humanLockedCustomers.map(c=><article key={c.customerId}><strong>{c.name}</strong>{safetyReviews[c.customerId] && <p>{safetyReviews[c.customerId]}</p>}<button onClick={()=>runDashboardAction("handback:"+c.customerId,{action:"hand_back_ai",customerId:c.customerId})}>Hand back to AI</button></article>)}
                 <h3 className="handled">Handled Automatically</h3>
-                {handledEvents.slice(0,12).map(e => <article key={e.id}><small>{e.time} · {e.label}</small><p>{e.detail}</p></article>)}
+                {handledEvents.slice(0,12).map(e => <article key={e.id}><small>{e.time} · {e.label === "Phone Call · Zero-Touch" ? channelBadge(e.label) : e.label}</small><p>{e.detail}</p></article>)}
                 {!handledEvents.length && <p>No activity yet.</p>}
               </aside>}
               {deskView === "Handoffs" && (
@@ -1527,6 +1672,8 @@ export default function VantiqDashboardPage() {
               )}
               {deskView === "Inventory" && (
                 <>
+                  <RushCard key={operatorId} operatorId={operatorId} slots={state?.slots ?? []}
+                    defaultSlot={booking.activity && selectedSlot ? booking.activity + ":" + selectedSlot : brief?.key} />
                   {/* Live Slots + River Rose Emergency */}
                   <div className="desk-glass rounded-xl border p-4 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1560,6 +1707,13 @@ export default function VantiqDashboardPage() {
                       )}
                     </div>
 
+                    <div className="release-controls">
+                      <label>Demo reservation<select value={releaseTarget?.id ?? ""} onChange={e => setReleaseId(e.target.value)}>
+                        {reservations.map(r => <option key={r.id} value={r.id}>{r.slot} · {r.activity} · {r.name} · {r.seats} pax · {r.kind}</option>)}
+                      </select></label>
+                      <button className="action-btn" disabled={agentBusy || !releaseTarget}
+                        onClick={() => releaseTarget && runDashboardAction("release", { action: "simulate_release", id: releaseTarget.id })}>Simulate Hold Expiry / Cancellation</button>
+                    </div>
                     {guideHolds.map((hold) => (
                       <div key={hold.id} className="guide-timer">
                         <Clock size={13} /> {hold.slot} · {hold.customerName} ·{" "}
@@ -2101,13 +2255,18 @@ export default function VantiqDashboardPage() {
             aria-label="TrustLock booking assistant" aria-hidden={!isChatOpen} inert={!isChatOpen}
             onKeyDown={e => { if (e.key === "Escape") minimizeAssistant(); }}>
           <header className="widget-head"><span className="assistant-mark"><Headphones size={22}/></span><div><h2>VantiQ TrustLock</h2><p>AI Booking Agent</p></div>
-            <button className="settings-btn" aria-label="Conversation settings" aria-expanded={demoOpen} onClick={()=>setDemoOpen(!demoOpen)}><EllipsisVertical size={17}/></button>
+            {activeChannel !== "Call" && <button className="settings-btn" aria-label="Conversation settings" aria-expanded={demoOpen} onClick={()=>setDemoOpen(!demoOpen)}><EllipsisVertical size={17}/></button>}
             <button aria-label="Close booking assistant" onClick={minimizeAssistant}><X size={16}/></button>
           </header>
           <nav className="channels" aria-label="Booking channel">{CHANNEL_OPTIONS.filter(c => c.id !== "Ad Click").map(c => {
             const Icon = c.id === "Desk" ? Globe : c.id === "WhatsApp" ? MessageCircle : c.id === "Instagram" ? Camera : PhoneCall;
             return <button key={c.id} aria-pressed={activeChannel===c.id} onClick={()=>setActiveChannel(c.id)}><Icon size={12}/>{c.label}</button>;
           })}</nav>
+          {activeChannel === "Call" ? (isChatOpen && <VoiceCallPanel key={operatorId} operatorId={operatorId}
+            sampleSlot={state?.slots.find(s => s.activityId === (rafting ? "rafting" : "court_hourly") && s.status === "open" &&
+              s.capacity - s.booked - s.activeHolds >= (rafting ? 4 : 1))?.slot ?? (rafting ? "12:00" : "18:00")}
+            onState={next => syncStateAndHandoffs(next, activeTab)} onContact={phone => { activeContact.current = phone; setCustomerPhone(phone); }}
+            queueControls={queueControls} />) : <>
           {isHumanTakeoverActive && <div className="safety-banner" role="status"><ShieldAlert size={15}/> {safetyEscalation ? "Safety Escalation · Human Manager Notified" : "Human handoff · Manager notified"}</div>}
           {demoOpen && (
             <div className="chat-settings">
@@ -2202,6 +2361,7 @@ export default function VantiqDashboardPage() {
                 <button disabled={!ready} className="action-btn"><LockKeyhole size={14}/>Confirm &amp; Lock 15-Min Hold</button>
               </form>
             )}
+            {queueControls}
             {sending && (
               <div className="typing">
                 {isMedicalSending
@@ -2262,7 +2422,7 @@ export default function VantiqDashboardPage() {
                 }}>{[<Waves key="raft" size={14}/>,<ShieldCheck key="safe" size={14}/>,<Users key="group" size={14}/>,<HeartPulse key="heart" size={14}/>][index]}{chip.label}</button>
               ))}
             </div>
-            </section></aside>
+            </section></>}</aside>
           <button ref={launcherRef} className="assistant-launcher" aria-controls="booking-assistant"
             aria-expanded={isChatOpen} onClick={isChatOpen ? minimizeAssistant : openAssistant}>
             {isChatOpen ? <X size={20}/> : <Headphones size={20}/>}

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
   type ActivityConfig,
   type ActivityId,
@@ -61,7 +62,7 @@ export interface WeatherCascadeState {
 }
 
 export interface SlotHold {
-  kind?: "guide";
+  kind?: "guide" | "priority";
   id: string;
   customerId: string;
   customerName: string;
@@ -71,6 +72,27 @@ export interface SlotHold {
   channel: PlatformChannel;
   createdAtMs: number;
   expiresAtMs: number;
+}
+
+export interface WaitlistOffer {
+  id: string;
+  activity: ActivityId;
+  slotTime: string;
+  pax: number;
+  position: number;
+  channel: PlatformChannel;
+  notes?: string;
+}
+
+export interface WaitlistEntry extends Omit<WaitlistOffer, "position"> {
+  customerId: string;
+  customerName: string;
+  phone: string;
+  joinedAt: number;
+  status: "waiting" | "notified" | "confirmed" | "expired";
+  holdId?: string;
+  bookingId?: string;
+  notification?: string;
 }
 
 export interface Booking {
@@ -86,6 +108,8 @@ export interface Booking {
   source: "online" | "desk_walkin";
   channel: PlatformChannel;
   status: "confirmed" | "reschedule_pending" | "cancelled";
+  tokenPaid?: number;
+  specialNotes?: string;
   proposedSlot?: string;
   graceLockUntil?: number;
   createdAt: string;
@@ -109,6 +133,9 @@ export interface CustomerMemoryEntry {
   lastActivityId?: ActivityId;
   lastSlot?: string;
   partySize?: number;
+  callDraft?: { callId?: string; activity: string | null; slot: string | null; groupSize: number | null;
+    age: number | null; weight: number | null; range?: [number, number]; youngest?: number };
+  waitlistOffer?: WaitlistOffer;
   ownerRequestCount?: number;
   currentGroupSize?: number;
   activeBookingId?: string;
@@ -233,6 +260,7 @@ export interface VantiqState {
   activities: Partial<Record<ActivityId, ActivityConfig>>;
   slots: SlotState[];
   holds: SlotHold[];
+  waitlist: WaitlistEntry[];
   bookings: Booking[];
   customerMemory: Record<string, CustomerMemoryEntry>;
   promiseLedger: PromiseLedgerEntry[];
@@ -288,6 +316,10 @@ export interface ExtractedIntent {
 }
 
 export interface AgentDecision {
+  status?: AtomicLock["status"];
+  reusedHold?: boolean;
+  position?: number;
+  waitlistEntryId?: string;
   outcome:
     | "booked"
     | "held"
@@ -332,6 +364,7 @@ export interface AgentDecision {
   criticalAlertTriggered: boolean;
   matchedKeywords: string[];
   bookingId?: string;
+  waitlistOffer?: WaitlistOffer;
   holdId?: string;
   softHold?: SoftHoldInfo;
   handoffId?: string;
@@ -386,6 +419,7 @@ interface InternalStore {
   operatorId: OperatorId;
   slots: SlotState[];
   holds: SlotHold[];
+  waitlist: WaitlistEntry[];
   bookings: Booking[];
   customerMemory: Record<string, CustomerMemoryEntry>;
   promiseLedger: PromiseLedgerEntry[];
@@ -401,6 +435,8 @@ interface InternalStore {
   preventedClashes: number;
   seq: number;
 }
+
+const rushScope = new AsyncLocalStorage<InternalStore>();
 
 const globalForVantiq = globalThis as unknown as {
   __vantiqMultiStore?: Record<OperatorId, InternalStore>;
@@ -550,6 +586,7 @@ function createShantiStore(): InternalStore {
       slot: "09:00",
       groupSize: 4,
       totalAmount: 4000,
+      tokenPaid: 800,
       source: "online",
       channel: "WhatsApp",
       status: "confirmed",
@@ -652,6 +689,7 @@ function createShantiStore(): InternalStore {
     operatorId: "shanti_rishikesh",
     slots,
     holds: [],
+    waitlist: [],
     bookings,
     customerMemory: {
       [rohanId]: {
@@ -833,6 +871,7 @@ function createAyushmanStore(): InternalStore {
     operatorId: "ayushman_pune",
     slots,
     holds: [],
+    waitlist: [],
     bookings,
     customerMemory: {
       [pranavId]: {
@@ -905,7 +944,9 @@ function getAllStores(): Record<OperatorId, InternalStore> {
 
 function getStore(operatorId?: string | null): InternalStore {
   const id = normalizeOperatorId(operatorId);
-  return getAllStores()[id];
+  const store = rushScope.getStore() ?? getAllStores()[id];
+  store.waitlist ??= [];
+  return store;
 }
 
 function nextId(prefix: string, operatorId?: OperatorId): string {
@@ -1009,6 +1050,25 @@ function detectAndUpdateLanguage(
   return { switched: false, language: mem.preferredLanguage };
 }
 
+// Wake the in-memory engine even when neither dashboard nor widget is polling.
+const expiryTimers = new Map<OperatorId, { at: number; timer: ReturnType<typeof setTimeout> }>();
+function scheduleWaitlistExpiry(store: InternalStore) {
+  if (rushScope.getStore()) return;
+  const previous = expiryTimers.get(store.operatorId);
+  const active = store.waitlist?.some(e => e.status === "waiting" || e.status === "notified");
+  const at = active ? store.holds.reduce((first, h) => Math.min(first, h.expiresAtMs), Infinity) : Infinity;
+  if (previous?.at === at) return;
+  if (previous) clearTimeout(previous.timer);
+  expiryTimers.delete(store.operatorId);
+  if (!Number.isFinite(at)) return;
+  const timer = setTimeout(() => {
+    expiryTimers.delete(store.operatorId);
+    releaseExpiredHolds(Date.now(), store.operatorId);
+  }, Math.max(0, at - Date.now()));
+  timer.unref?.();
+  expiryTimers.set(store.operatorId, { at, timer });
+}
+
 export function releaseExpiredHolds(
   now = Date.now(),
   operatorId: OperatorId = "shanti_rishikesh"
@@ -1016,12 +1076,110 @@ export function releaseExpiredHolds(
   const store = getStore(operatorId);
   const before = store.holds.length;
   store.holds = store.holds.filter((h) => h.expiresAtMs > now);
+  const released = before - store.holds.length;
+  for (const entry of store.waitlist) {
+    if (entry.status === "notified" && !store.holds.some(h => h.id === entry.holdId)) entry.status = "expired";
+  }
   for (const s of store.slots) {
     s.activeHolds = store.holds
       .filter((h) => h.activityId === s.activityId && h.slot === s.slot)
       .reduce((sum, h) => sum + h.seats, 0);
+    if (s.status === "open") allocateWaitlist(store, s, now);
   }
-  return before - store.holds.length;
+  scheduleWaitlistExpiry(store);
+  return released;
+}
+
+function sameSlot(entry: WaitlistOffer | WaitlistEntry, slot: SlotState) {
+  return entry.activity === slot.activityId && entry.slotTime === slot.slot;
+}
+
+function waitlistEligible(store: InternalStore, customerId: string) {
+  const memory = store.customerMemory[customerId];
+  return memory && memory.mode === "ai" && !memory.lockedSafetyFacts;
+}
+
+function allocateWaitlist(store: InternalStore, slot: SlotState, now: number) {
+  const operatorId = store.operatorId;
+  for (const entry of store.waitlist) {
+    if (entry.status !== "waiting" || !sameSlot(entry, slot) || !waitlistEligible(store, entry.customerId)) continue;
+    const existing = store.bookings.find(b => b.customerId === entry.customerId && b.status === "confirmed" &&
+      b.activityId === slot.activityId && b.slot === slot.slot);
+    const seats = entry.pax - (existing?.groupSize ?? 0);
+    if (seats <= 0) { entry.status = "confirmed"; entry.bookingId = existing?.id; continue; }
+    const own = store.holds.filter(h => h.customerId === entry.customerId && h.activityId === slot.activityId && h.slot === slot.slot);
+    const ownedSeats = own.reduce((n, h) => n + h.seats, 0);
+    if (seats > getEffectiveSlotCapacity(slot) - slot.booked - slot.activeHolds + ownedSeats) continue;
+    store.holds = store.holds.filter(h => !own.includes(h));
+    const id = nextId("PRIORITY", operatorId);
+    store.holds.push({ id, kind: "priority", customerId: entry.customerId, customerName: entry.customerName,
+      activityId: slot.activityId, slot: slot.slot, seats, channel: entry.channel, createdAtMs: now, expiresAtMs: now + 600_000 });
+    slot.activeHolds += seats - ownedSeats;
+    entry.holdId = id;
+    entry.status = "notified";
+    entry.notification = `Good news! ${seats} ${seats === 1 ? "seat just opened" : "seats just opened"} for ${slot.slot} ${slot.activityName}. Tap Confirm within 10 mins to lock with your ₹200 token.`;
+    recordConversationTurn(entry.phone, "assistant", entry.notification, operatorId);
+    logPromiseEntry({ ...entry, status: "confirmed", promiseSummary: entry.notification }, operatorId);
+  }
+}
+
+export function joinWaitlist(operatorId: OperatorId, phone: string, offerId: string) {
+  const store = getStore(operatorId);
+  releaseExpiredHolds(Date.now(), operatorId);
+  const id = normalizeCustomerId(phone);
+  const memory = store.customerMemory[id];
+  const offer = memory?.waitlistOffer;
+  const prior = store.waitlist.find(e => e.customerId === id && e.id === offerId);
+  if (prior) return { ok: true, entry: prior };
+  if (!offer || offer.id !== offerId || !waitlistEligible(store, id))
+    return { ok: false, message: "This waitlist offer is no longer available." };
+  const slot = getSlotState(offer.activity, offer.slotTime, operatorId);
+  if (slot?.status !== "open") return { ok: false, message: "This slot is closed." };
+  const duplicate = store.waitlist.find(e => e.customerId === id && e.activity === offer.activity &&
+    e.slotTime === offer.slotTime && (e.status === "waiting" || e.status === "notified"));
+  if (duplicate && duplicate.pax !== offer.pax) return { ok: false, message: "You already have a waitlist entry for this slot and a different party size." };
+  const entry: WaitlistEntry = duplicate ?? { ...offer, customerName: memory.name, phone: memory.phone,
+    customerId: id, joinedAt: Date.now(), status: "waiting" };
+  if (!duplicate) store.waitlist.push(entry);
+  delete memory.waitlistOffer;
+  releaseExpiredHolds(Date.now(), operatorId);
+  return { ok: true, entry };
+}
+
+export function confirmWaitlist(operatorId: OperatorId, phone: string, entryId: string) {
+  const store = getStore(operatorId);
+  releaseExpiredHolds(Date.now(), operatorId);
+  const entry = store.waitlist.find(e => e.id === entryId && e.customerId === normalizeCustomerId(phone));
+  if (entry?.status === "confirmed") return { ok: true, message: "Slot already confirmed." };
+  if (!entry || entry.status !== "notified" || !waitlistEligible(store, entry.customerId))
+    return { ok: false, message: "This priority hold is no longer available." };
+  const result = bookOrUpdateSlot(phone, entry.customerName, entry.activity, entry.slotTime, entry.pax, entry.channel, operatorId);
+  if (!result.ok || !result.booking) return { ok: false, message: result.reason };
+  entry.status = "confirmed";
+  entry.bookingId = result.booking.id;
+  if (entry.notes) result.booking.specialNotes = entry.notes;
+  logPromiseEntry({ ...entry, status: "confirmed", linkedBookingId: entry.bookingId,
+    promiseSummary: `Priority waitlist confirmed · ${entry.customerName} · ${entry.pax} pax · ${entry.slotTime}` }, operatorId);
+  return { ok: true, message: "Priority slot confirmed." };
+}
+
+export function releaseReservation(operatorId: OperatorId, reservationId: string, phone?: string) {
+  const store = getStore(operatorId);
+  releaseExpiredHolds(Date.now(), operatorId);
+  const owner = phone === undefined ? undefined : normalizeCustomerId(phone);
+  const hold = store.holds.find(h => h.id === reservationId && (!owner || h.customerId === owner));
+  const booking = store.bookings.find(b => b.id === reservationId && (!owner || b.customerId === owner));
+  if (hold) store.holds = store.holds.filter(h => h !== hold);
+  else if (booking?.status === "confirmed" && !isBookingGraceLocked(booking)) {
+    const slot = getSlotState(booking.activityId, booking.slot, operatorId);
+    if (!slot) return { ok: false, message: "Slot unavailable." };
+    booking.status = "cancelled";
+    slot.booked = Math.max(0, slot.booked - booking.groupSize);
+    const mem = store.customerMemory[booking.customerId];
+    if (mem?.activeBookingId === booking.id) { delete mem.activeBookingId; delete mem.currentGroupSize; }
+  } else return { ok: false, message: "Reservation already released or inside its grace window." };
+  releaseExpiredHolds(Date.now(), operatorId);
+  return { ok: true, message: "Reservation released. The priority waitlist is up to date." };
 }
 
 export function detectGhostedLeads(
@@ -1836,7 +1994,7 @@ export function hold_slot(
     };
   }
 
-  store.holds = store.holds.filter((h) => h.customerId !== mem.customerId);
+  store.holds = store.holds.filter((h) => h.customerId !== mem.customerId || (h.kind === "priority" && (h.activityId !== config.id || h.slot !== resolvedSlot)));
   const hold: SlotHold = {
     id: nextId("HOLD", operatorId),
     customerId: mem.customerId,
@@ -1883,6 +2041,64 @@ export function hold_slot(
   };
 }
 
+type LockRequest = {
+  operatorId: OperatorId; activity: string | null; slot: string | null; pax: number;
+  phone: string; name: string; channel: PlatformChannel; notes?: string;
+};
+type AtomicLock = ReturnType<typeof hold_slot> & {
+  status: "LOCKED" | "WAITLISTED" | "DECLINED"; position?: number; entryId?: string; reusedHold?: boolean;
+};
+
+const slotTails = new Map<string, Promise<void>>();
+
+export function lockSlotAtomically(request: LockRequest): Promise<AtomicLock> {
+  const { operatorId, phone, name, channel, pax } = request;
+  const customerId = normalizeCustomerId(phone);
+  const memory = getStore(operatorId).customerMemory[customerId];
+  const activity = normalizeActivityId(request.activity, operatorId) ?? memory?.lastActivityId ?? OPERATORS[operatorId].defaultActivityId;
+  const slot = normalizeSlot(request.slot) ?? memory?.lastSlot ?? OPERATORS[operatorId].activities[activity]!.slots[0];
+  const key = [rushScope.getStore() ? "simulation" : "live", operatorId, activity, slot].join("/");
+  const previous = slotTails.get(key) ?? Promise.resolve();
+  const turn = previous.then((): AtomicLock => {
+    const store = getStore(operatorId);
+    const guest = store.customerMemory[customerId];
+    if (guest?.mode === "human") {
+      return { ok: false, status: "DECLINED", reason: "Manager review is required for this customer." };
+    }
+    const now = Date.now();
+    if (store.holds.some(h => h.expiresAtMs <= now)) releaseExpiredHolds(now, operatorId);
+    const slotState = getSlotState(activity, slot, operatorId);
+    const existing = store.holds.find(h => h.customerId === customerId && h.activityId === activity &&
+      h.slot === slot && h.expiresAtMs > now);
+    if (slotState?.status === "open" && existing?.kind === "priority") {
+      return { ok: false, status: "DECLINED", reason: "Your priority hold is ready. Tap Confirm & Lock Slot to confirm it." };
+    }
+    if (slotState?.status === "open" && existing && !existing.kind && existing.seats === pax) {
+      const softHold = buildSoftHold({ operatorId, activityName: slotState.activityName, slot, partySize: pax,
+        unitPrice: slotState.price, expiresAtMs: existing.expiresAtMs, now });
+      return { ok: true, status: "LOCKED", reusedHold: true, hold: existing, softHold,
+        remainingSeats: Math.max(0, getEffectiveSlotCapacity(slotState) - slotState.booked - slotState.activeHolds),
+        reason: `Your ${pax}-seat hold for ${slotState.activityName} at ${slot} is already active.` };
+    }
+    const result = hold_slot(phone, name, activity, slot, pax, channel, now, operatorId);
+    if (result.ok) return { ...result, status: "LOCKED" };
+    if (result.remainingSeats === undefined) return { ...result, status: "DECLINED" };
+    const line = store.waitlist.filter(e => e.activity === activity && e.slotTime === slot && e.status === "waiting");
+    const index = line.findIndex(e => e.customerId === customerId);
+    const position = index < 0 ? line.length + 1 : index + 1;
+    const entry = line[index] ?? { id: crypto.randomUUID(), customerId, customerName: name, phone,
+      activity, slotTime: slot, pax, channel, notes: request.notes, joinedAt: now, status: "waiting" };
+    if (index < 0) store.waitlist.push(entry);
+    else if (entry.pax !== pax) return { ...result, status: "DECLINED", reason: "A different party size is already on this waitlist." };
+    scheduleWaitlistExpiry(store);
+    return { ...result, status: "WAITLISTED", position, entryId: entry.id,
+      reason: `You're #${position} on the Priority Waitlist for ${slot}. We'll ping you when seats open.` };
+  });
+  const tail = turn.then(() => {}, () => {});
+  slotTails.set(key, tail);
+  return turn.finally(() => { if (slotTails.get(key) === tail) slotTails.delete(key); });
+}
+
 export function bookOrUpdateSlot(
   rawPhone: string,
   name: string,
@@ -1905,9 +2121,8 @@ export function bookOrUpdateSlot(
   releaseExpiredHolds(now, operatorId);
 
   const mem = getOrCreateCustomerMemory(rawPhone, name, channel, now, operatorId);
-  const existingBooking = store.bookings.find(
-    (b) => b.customerId === mem.customerId && b.status === "confirmed"
-  );
+  const confirmed = store.bookings.filter(b => b.customerId === mem.customerId && b.status === "confirmed");
+  const existingBooking = confirmed.find(b => b.activityId === activity && b.slot === slot) ?? confirmed[0];
 
   const resolvedActivityId =
     normalizeActivityId(activity, operatorId) ??
@@ -2028,7 +2243,7 @@ export function bookOrUpdateSlot(
       store.savedRevenue += existingBooking.totalAmount - prevAmount;
     }
 
-    store.holds = store.holds.filter((h) => h.customerId !== mem.customerId);
+    store.holds = store.holds.filter((h) => h.customerId !== mem.customerId || (h.kind === "priority" && (h.activityId !== config.id || h.slot !== resolvedSlot)));
     releaseExpiredHolds(now, operatorId);
 
     mem.lastActivityId = config.id;
@@ -2113,7 +2328,7 @@ export function bookOrUpdateSlot(
 
   targetSlotState.booked += groupSize;
   store.savedRevenue += booking.totalAmount;
-  store.holds = store.holds.filter((h) => h.customerId !== mem.customerId);
+  store.holds = store.holds.filter((h) => h.customerId !== mem.customerId || (h.kind === "priority" && (h.activityId !== config.id || h.slot !== resolvedSlot)));
   releaseExpiredHolds(now, operatorId);
   store.bookings.unshift(booking);
 
@@ -2310,6 +2525,10 @@ export function triggerRiverRiseCancel(
 
   for (const slotState of matchingSlots) {
     slotState.status = "cancelled_river_rise";
+    for (const entry of store.waitlist.filter(e => sameSlot(e, slotState) && (e.status === "waiting" || e.status === "notified"))) {
+      entry.status = "expired";
+      if (entry.holdId) store.holds = store.holds.filter(h => h.id !== entry.holdId);
+    }
     const affectedBookings = store.bookings.filter(
       (b) =>
         b.activityId === slotState.activityId &&
@@ -2462,16 +2681,19 @@ export function teachFaq(
   return { ok: true, message: `AI learned answer for "${questionText}".`, faq };
 }
 
-export function processAgentDecision(
-  extracted: ExtractedIntent,
-  context: {
+type DecisionContext = {
     phone: string;
     name: string;
     rawMessage: string;
+    voiceCall?: boolean;
+    callId?: string;
     channel?: PlatformChannel;
     operatorId?: OperatorId;
-  }
-): AgentDecision {
+  };
+
+export function processAgentDecision(extracted: ExtractedIntent, context: DecisionContext): AgentDecision;
+export function processAgentDecision(extracted: ExtractedIntent, context: DecisionContext, atomic: true): AgentDecision | Promise<AgentDecision>;
+export function processAgentDecision(extracted: ExtractedIntent, context: DecisionContext, atomic = false): AgentDecision | Promise<AgentDecision> {
   const operatorId = normalizeOperatorId(context.operatorId);
   const store = getStore(operatorId);
   const op = OPERATORS[operatorId];
@@ -2737,6 +2959,27 @@ export function processAgentDecision(
     };
   }
 
+  // Carry explicit booking details between spoken turns. The raw turn still goes
+  // through the same safety, takeover, pricing and capacity checks below.
+  const previous = context.voiceCall && context.callId === mem.callDraft?.callId ? mem.callDraft : undefined;
+  const callRange = context.voiceCall && rawMessage.match(/(\d+(?:\.\d+)?)\s*(?:kg\s*)?(?:–|-|to|and)\s*(\d+(?:\.\d+)?)\s*(?:kg|kilograms?)/i);
+  const callYoungest = context.voiceCall && rawMessage.match(/(?:youngest(?: person's)?(?: age)?(?: is)?[: ]+|(?:everyone|all)(?: is| are)?\s+)(\d{1,3})/i);
+  const explicitParty = context.voiceCall ? extractPartySize(callRange ? rawMessage.replace(callRange[0], "") : rawMessage) : null;
+  const continuing = previous && (callRange || callYoungest || extracted.age != null || extracted.weight != null || extracted.slot || explicitParty || extracted.activity);
+  const callBooking = context.voiceCall && (extracted.intent === "book" || extracted.intent === "update_booking" ||
+    (continuing && !["cancel", "human_handoff", "greeting"].includes(extracted.intent) && !rawMessage.includes("?")));
+  const draft: CustomerMemoryEntry["callDraft"] = callBooking ? {
+    callId: context.callId,
+    activity: extracted.activity ?? previous?.activity ?? null,
+    slot: extracted.slot ?? previous?.slot ?? null,
+    groupSize: explicitParty ?? (callRange ? previous?.groupSize : extracted.groupSize ?? previous?.groupSize) ?? null,
+    youngest: callYoungest ? Number(callYoungest[1]) : previous?.youngest,
+    range: callRange ? [Number(callRange[1]), Number(callRange[2])] : previous?.range,
+    age: extracted.age ?? previous?.age ?? null, weight: extracted.weight ?? previous?.weight ?? null,
+  } : undefined;
+  if (draft) extracted = { ...extracted, ...draft, intent: "book", age: draft.youngest ?? draft.age };
+  if (context.voiceCall && extracted.intent === "cancel") delete mem.callDraft;
+
   const resolvedActivityId =
     normalizeActivityId(extracted.activity, operatorId) ??
     (extracted.intent === "update_booking" || existingBooking
@@ -2750,8 +2993,8 @@ export function processAgentDecision(
 
   // 1. Deterministic Safety & Critical Check (sets mode="human" on escalation)
   const limits = resolvedActivityId ? op.activities[resolvedActivityId] : undefined;
-  if (range) {
-    const min = Number(range[1]), max = Number(range[2]);
+  if (range || draft?.range) {
+    const [min, max] = draft?.range ?? [Number(range![1]), Number(range![2])];
     extracted = { ...extracted, weight: limits?.maxWeight !== undefined && max > limits.maxWeight ? max : min };
   }
   const safety = checkSafetyAndCritical(
@@ -2937,6 +3180,17 @@ export function processAgentDecision(
     };
   }
 
+  // Only an unambiguous customer instruction can release a reservation in chat.
+  if (/^(?:please )?cancel (?:my |the )?(?:booking|hold|reservation)(?: please)?[.!]?$/i.test(rawMessage.trim())) {
+    const reservations = [...store.holds.filter(h => h.customerId === mem.customerId),
+      ...store.bookings.filter(b => b.customerId === mem.customerId && b.status === "confirmed")];
+    const result = reservations.length === 1 ? releaseReservation(operatorId, reservations[0].id, phone)
+      : { ok: false, message: reservations.length ? "Choose the reservation to cancel below." : "You have no active reservation to cancel." };
+    return { outcome: "chat", allowed: result.ok, mode: mem.mode, operatorId, customerId: mem.customerId,
+      preferredLanguage: mem.preferredLanguage, ruleFired: "CUSTOMER_CANCELLATION", reason: result.message,
+      discountIntent: false, isZeroHumorCase: false, criticalAlertTriggered: false, matchedKeywords: [] };
+  }
+
   // 2. Booking / Update Flow
   const parsedParty = extracted.groupSize ?? extractPartySize(rawMessage);
   const isBookingOrUpdate =
@@ -2957,7 +3211,19 @@ export function processAgentDecision(
     const groupMissing = targetGroupSize > 1 && (!youngest || !range || Number(range[1]) <= 0 || Number(range[2]) < Number(range[1]));
     const missingIdentity = hold && (!Number.isInteger(extracted.age) || extracted.age! < 0 ||
       (targetAct.minWeight !== undefined && !(extracted.weight! > 0)));
-    if (review || groupMissing || missingIdentity) {
+    if (context.voiceCall && !hold) {
+      const missing = !draft?.activity ? "Which activity would you like to book?"
+        : !draft.slot ? "What time would you like?"
+        : !draft.groupSize ? "How many people should I hold seats for?"
+        : draft.groupSize > 1 && (draft.youngest == null || !draft.range || draft.range[0] <= 0 || draft.range[1] < draft.range[0])
+          ? "What’s the youngest age and the lightest and heaviest weight in your group?"
+        : extracted.age == null ? "How old is the guest?"
+        : targetAct.minWeight && !(extracted.weight! > 0) ? "What is the guest’s weight in kilograms?" : "";
+      if (draft) mem.callDraft = draft;
+      if (missing) return { outcome: "needs_details", allowed: false, mode: mem.mode, operatorId,
+        customerId: mem.customerId, preferredLanguage: mem.preferredLanguage, ruleFired: "GROUP_DETAILS",
+        reason: missing, discountIntent: false, isZeroHumorCase: false, criticalAlertTriggered: false, matchedKeywords: [] };
+    } else if (review || groupMissing || missingIdentity) {
       return { outcome: "needs_details", allowed: false, mode: mem.mode, operatorId, customerId: mem.customerId,
         preferredLanguage: mem.preferredLanguage, ruleFired: groupMissing ? "GROUP_DETAILS" : "BOOKING_REVIEW",
         activityId: resolvedActivityId ?? undefined, slot: normalizeSlot(extracted.slot) ?? undefined,
@@ -2966,12 +3232,29 @@ export function processAgentDecision(
           : "Review your details to lock a 15-minute hold.", discountIntent: false,
         isZeroHumorCase: false, criticalAlertTriggered: false, matchedKeywords: [] };
     }
-    if (hold) {
-      const result = hold_slot(phone, name, targetAct.id, targetSlot, targetGroupSize, channel, now, operatorId);
-      return { outcome: result.ok ? "held" : "slot_full", allowed: result.ok, mode: mem.mode, operatorId,
-        preferredLanguage: mem.preferredLanguage, customerId: mem.customerId, ruleFired: "CUSTOMER_HOLD",
-        reason: result.reason, softHold: result.softHold, holdId: result.hold?.id, suggestedSlot: result.suggestedSlot,
-        discountIntent: false, isZeroHumorCase: false, criticalAlertTriggered: false, matchedKeywords: [] };
+    function offerWaitlist(remaining?: number) {
+      if (remaining === undefined || targetGroupSize <= remaining || !Number.isSafeInteger(targetGroupSize)) return;
+      const queue = store.waitlist.filter(e => e.activity === targetAct.id && e.slotTime === targetSlot && e.status === "waiting");
+      const index = queue.findIndex(e => e.customerId === mem.customerId);
+      const offer: WaitlistOffer = { id: crypto.randomUUID(), activity: targetAct.id, slotTime: targetSlot,
+        pax: targetGroupSize, channel, notes: extracted.specialNotes ?? undefined, position: index >= 0 ? index + 1 : queue.length + 1 };
+      mem.waitlistOffer = offer;
+      return offer;
+    }
+    if (hold || context.voiceCall) {
+      function finish(result: ReturnType<typeof hold_slot>, lock?: AtomicLock): AgentDecision {
+        if (context.voiceCall && result.ok) delete mem.callDraft;
+        if (result.ok || lock?.status === "WAITLISTED") delete mem.waitlistOffer;
+        return { outcome: result.ok ? "held" : "slot_full", allowed: result.ok, mode: mem.mode, operatorId,
+          preferredLanguage: mem.preferredLanguage, customerId: mem.customerId, ruleFired: "CUSTOMER_HOLD",
+          status: lock?.status, reusedHold: lock?.reusedHold, position: lock?.position, waitlistEntryId: lock?.entryId,
+          waitlistOffer: !lock && !result.ok ? offerWaitlist(result.remainingSeats) : undefined,
+          reason: result.reason, softHold: result.softHold, holdId: result.hold?.id, suggestedSlot: result.suggestedSlot,
+          discountIntent: false, isZeroHumorCase: false, criticalAlertTriggered: false, matchedKeywords: [] };
+      }
+      if (atomic) return lockSlotAtomically({ phone, name, activity: targetAct.id, slot: targetSlot,
+        pax: targetGroupSize, channel, operatorId, notes: extracted.specialNotes ?? undefined }).then(lock => finish(lock, lock));
+      return finish(hold_slot(phone, name, targetAct.id, targetSlot, targetGroupSize, channel, now, operatorId));
     }
 
     if (targetAct.id === "rafting" && /\bguide lock\b/i.test(rawMessage)) {
@@ -2993,6 +3276,7 @@ export function processAgentDecision(
         activityName: targetAct.name,
         slot: targetSlot,
         groupSize: targetGroupSize,
+        waitlistOffer: !hold.ok ? offerWaitlist(hold.remainingSeats) : undefined,
         remainingSeats: hold.remainingSeats,
         suggestedSlot: hold.suggestedSlot,
         holdId: hold.hold?.id,
@@ -3028,6 +3312,7 @@ export function processAgentDecision(
         activityName: targetAct.name,
         slot: targetSlot,
         groupSize: targetGroupSize,
+        waitlistOffer: offerWaitlist(result.remainingSeats),
         remainingSeats: result.remainingSeats,
         suggestedSlot: result.suggestedSlot,
         reason: result.reason,
@@ -3036,6 +3321,8 @@ export function processAgentDecision(
       };
     }
 
+    delete mem.waitlistOffer;
+    if (result.booking && extracted.specialNotes) result.booking.specialNotes = extracted.specialNotes;
     const bookingSize = result.booking?.groupSize ?? targetGroupSize;
     const softHold = buildSoftHold({
       operatorId,
@@ -3340,6 +3627,7 @@ export function approveOwnerItem(
   operatorId: OperatorId = "shanti_rishikesh"
 ): { ok: boolean; message: string } {
   const store = getStore(operatorId);
+  releaseExpiredHolds(Date.now(), operatorId);
   const resolution = params.resolution ?? "approved";
 
   if (params.alertId) {
@@ -3394,9 +3682,11 @@ export function resetStore(operatorId?: OperatorId): void {
   const stores = getAllStores();
   if (!operatorId || operatorId === "shanti_rishikesh") {
     stores.shanti_rishikesh = createShantiStore();
+    scheduleWaitlistExpiry(stores.shanti_rishikesh);
   }
   if (!operatorId || operatorId === "ayushman_pune") {
     stores.ayushman_pune = createAyushmanStore();
+    scheduleWaitlistExpiry(stores.ayushman_pune);
   }
 }
 
@@ -3435,6 +3725,7 @@ export function getState(
       graceLockUntil: s.graceLockUntil && s.graceLockUntil > now ? s.graceLockUntil : undefined,
     })),
     holds: [...store.holds],
+    waitlist: [...store.waitlist],
     bookings: store.bookings.map((b) => ({
       ...b,
       graceLockUntil: b.graceLockUntil && b.graceLockUntil > now ? b.graceLockUntil : undefined,
@@ -3684,5 +3975,55 @@ export function runRedTeamAudit(
     return { operatorId, passed, total: results.length, results };
   } finally {
     globalForVantiq.__vantiqMultiStore = snapshot;
+    scheduleWaitlistExpiry(snapshot[operatorId]);
   }
 }
+
+export async function simulateSlotRush(operatorId: OperatorId, selected: SlotState, totalRequests: number) {
+  // Each run starts at the observed occupancy. Keep real guests, timers and
+  // notifications outside the simulation's async context.
+  const slot = { ...selected, booked: selected.booked + selected.activeHolds, activeHolds: 0 };
+  const snapshot: InternalStore = {
+    operatorId, slots: [slot], holds: [], bookings: [], waitlist: [], customerMemory: {},
+    promiseLedger: [], ownerAlerts: [], handoffRequests: [], ghostedLeads: [], learnedFaqs: [], unknownQuestions: [],
+    recentSlotEvents: [], weatherCascade: null, savedRevenue: 0, preventedClashes: 0, seq: 0,
+    dropOffReasons: { ...getStore(operatorId).dropOffReasons },
+  };
+  const channels = [
+    { key: "whatsapp", channel: "WhatsApp", label: "WhatsApp" },
+    { key: "instagram", channel: "Instagram", label: "Instagram" },
+    { key: "web", channel: "Desk", label: "Web" },
+    { key: "call", channel: "Call", label: "Call" },
+  ] as const;
+  return rushScope.run(snapshot, async () => {
+    const maxCapacity = getEffectiveSlotCapacity(slot);
+    const availableAtStart = maxCapacity - slot.booked;
+    const channelBreakdown = { whatsapp: 0, instagram: 0, web: 0, call: 0 };
+    const start = performance.now();
+    const results = await Promise.all(Array.from({ length: totalRequests }, async (_, i) => {
+      const channel = channels[Math.floor(Math.random() * channels.length)];
+      channelBreakdown[channel.key]++;
+      const name = "Guest " + (i + 1);
+      const result = await lockSlotAtomically({ operatorId, activity: slot.activityId, slot: slot.slot,
+        phone: "rush-" + i, name, pax: 1, channel: channel.channel });
+      return { name, channel: channel.label, status: result.status, position: result.position, holdId: result.hold?.id };
+    }));
+    const durationMs = Number((performance.now() - start).toFixed(3));
+    const locked = results.filter(r => r.status === "LOCKED");
+    const waiting = results.filter(r => r.status === "WAITLISTED");
+    const seatsLocked = snapshot.holds.reduce((n, h) => n + h.seats, 0);
+    const doubleBookings = Math.max(0, slot.booked + seatsLocked - maxCapacity);
+    if (doubleBookings || seatsLocked !== Math.min(totalRequests, availableAtStart) ||
+        seatsLocked !== locked.length || new Set(locked.map(r => r.holdId)).size !== locked.length ||
+        waiting.length !== snapshot.waitlist.length || waiting.some((r, i) => r.position !== i + 1) ||
+        locked.length + waiting.length !== totalRequests) {
+      throw new Error("The rush failed the capacity or FIFO accounting check.");
+    }
+    return { operatorId, slotTime: slot.slot, activity: slot.activityId, maxCapacity, availableAtStart,
+      totalRequests, seatsLocked, bookingsConfirmed: locked.length, autoWaitlisted: waiting.length,
+      doubleBookings, operatorClicksRequired: 0, channelBreakdown, durationMs,
+      sampleLog: [...locked.slice(0, 5), ...waiting.slice(0, 3)] };
+  });
+}
+
+export type RushReport = Awaited<ReturnType<typeof simulateSlotRush>>;
