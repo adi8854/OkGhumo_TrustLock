@@ -2266,6 +2266,13 @@ export default function VantiqDashboardPage() {
             sampleSlot={state?.slots.find(s => s.activityId === (rafting ? "rafting" : "court_hourly") && s.status === "open" &&
               s.capacity - s.booked - s.activeHolds >= (rafting ? 4 : 1))?.slot ?? (rafting ? "12:00" : "18:00")}
             onState={next => syncStateAndHandoffs(next, activeTab)} onContact={phone => { activeContact.current = phone; setCustomerPhone(phone); }}
+            takeover={isHumanTakeoverActive}
+            holdCard={state?.holds.filter(h => h.customerId === activeCustomerId && h.channel === "Call" && !h.kind).map(h =>
+              <div className="call-confirm" role="status" key={h.id}><strong>Slot Locked via Call{h.tokenDelivery === "sent" ? " · ₹200 UPI Token Link auto-sent to WhatsApp" :
+                  h.tokenDelivery === "unavailable" ? " · WhatsApp delivery unavailable" : ""}</strong>
+                <small>{h.slot} · {h.seats} × ₹200 · {formatCountdown(h.expiresAtMs, nowMs)}</small>
+                <a href={"upi://pay?" + new URLSearchParams({pa:"okghumo@upi", am:String(h.seats * 200), cu:"INR", tn:h.id})}>Pay ₹{h.seats * 200} via UPI</a>
+              </div>)}
             queueControls={queueControls} />) : <>
           {isHumanTakeoverActive && <div className="safety-banner" role="status"><ShieldAlert size={15}/> {safetyEscalation ? "Safety Escalation · Human Manager Notified" : "Human handoff · Manager notified"}</div>}
           {demoOpen && (

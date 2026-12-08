@@ -62,6 +62,7 @@ export interface WeatherCascadeState {
 }
 
 export interface SlotHold {
+  tokenDelivery?: string;
   kind?: "guide" | "priority";
   id: string;
   customerId: string;
@@ -72,6 +73,11 @@ export interface SlotHold {
   channel: PlatformChannel;
   createdAtMs: number;
   expiresAtMs: number;
+}
+
+export function recordTokenDelivery(operatorId: OperatorId, holdId: string, status: string) {
+  const hold = getStore(operatorId).holds.find(item => item.id === holdId);
+  if (hold) hold.tokenDelivery = status;
 }
 
 export interface WaitlistOffer {

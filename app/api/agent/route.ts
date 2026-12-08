@@ -26,6 +26,7 @@ import {
   pre_guard,
   processAgentDecision,
   recordConversationTurn,
+  recordTokenDelivery,
   resetStore,
   respondToHandoff,
   teachFaq,
@@ -546,6 +547,7 @@ export async function POST(req: Request) {
       const held = voiceCall && !decision.reusedHold && decision.outcome === "held" ? decision.softHold : undefined;
       const payment = held ? await sendCallPayment(held, phone, body.demo === true) : undefined;
       if (held && payment) {
+        if (decision.holdId) recordTokenDelivery(operatorId, decision.holdId, payment.status);
         const status = payment.status === "sent" ? "Token sent to WhatsApp" : payment.status === "simulated" ? "Demo token link" : "WhatsApp unavailable";
         const [hour, minute] = held.slot.split(":");
         const time = (Number(hour) % 12 || 12) + ":" + minute + (Number(hour) < 12 ? " AM" : " PM");

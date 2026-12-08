@@ -34,3 +34,9 @@ You can check out [the Next.js GitHub repository](https://github.com/vercel/next
 The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
 
 Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+
+## TrustLock voice calls
+
+Set `NEXT_PUBLIC_VAPI_PUBLIC_KEY` and `NEXT_PUBLIC_VAPI_ASSISTANT_ID` in `.env.local`, then restart the development server or rebuild the deployment. The Call tab uses the saved assistant’s voice and transcriber and attaches the synchronous `trustlock_booking_engine` function for each call. Enable transcript and speech updates in the assistant’s client messages settings.
+
+Vapi must be able to reach `POST /api/vapi` over public HTTPS. On a deployed storefront the widget uses its own origin. For local development set `NEXT_PUBLIC_VAPI_WEBHOOK_URL` to the full HTTPS tunnel URL ending in `/api/vapi`, forwarding to the same running app so the dashboard and webhook share inventory. **Simulate Sample Call** runs locally without Vapi or a microphone.
